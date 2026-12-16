@@ -8,7 +8,7 @@
 
 Unlike my other projects, this project has been AI assisted, use at your own risk!
 
-It requires a Neovim nightly with `vim.async`, and [blink.lib](https://github.com/saghen/blink.lib)'s `vim-async` branch.
+It requires Neovim nightly with `vim.async`, and [blink.lib](https://github.com/saghen/blink.lib)'s `vim-async` branch.
 
 ```lua
 vim.pack.add({

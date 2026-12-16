@@ -167,6 +167,9 @@ function Transcript:block(block)
       or { hl_group = hl.hl_group, end_row = row + hl.index + 1, strict = false }
     vim.api.nvim_buf_set_extmark(bufnr, ns, row + hl.index, hl.col or 0, opts)
   end
+  for _, virt_line in ipairs(block.virt_lines or {}) do
+    vim.api.nvim_buf_set_extmark(bufnr, ns, row + virt_line.index, 0, { virt_lines = { virt_line.chunks } })
+  end
   if block.call ~= nil then
     local id = vim.api.nvim_buf_set_extmark(bufnr, call_ns, row, 0, { end_row = row + #block.lines - 1 })
     self.calls[id] = block.call

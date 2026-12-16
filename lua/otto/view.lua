@@ -45,6 +45,9 @@ end
 
 --- @param event otto.Event
 function View:on_log(event)
+  local win = vim.fn.bufwinid(self.bufnr)
+  local info = win ~= -1 and vim.fn.getwininfo(win)[1]
+  self.layout.width = info and info.width - info.textoff or nil
   for _, op in ipairs(self.layout:add(event)) do
     self.transcript:apply(op)
   end

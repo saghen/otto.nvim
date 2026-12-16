@@ -48,7 +48,10 @@ local function captures(text, lang, fn)
     if query == nil then return end
     for id, node, metadata in query:iter_captures(tree:root(), text) do
       local name = query.captures[id]
-      if not skipped[name] and not vim.startswith(name, '_') then
+      -- GFM strikes through between single tildes too, like from "(~3s" to "~1s)"
+      local approximate = name == 'markup.strikethrough'
+        and not vim.startswith(vim.treesitter.get_node_text(node, text), '~~')
+      if not skipped[name] and not vim.startswith(name, '_') and not approximate then
         local range = vim.treesitter.get_range(node, text, metadata[id])
         local priority = tonumber(metadata.priority or metadata[id] and metadata[id].priority)
         fn(range, '@' .. name .. '.' .. language, vim.hl.priorities.treesitter + (priority or 0))

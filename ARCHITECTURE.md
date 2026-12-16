@@ -38,7 +38,7 @@ See `event.lua` for the fields
 { type = 'turn_end', aborted, started, worked }
 ```
 
-- **Tools are normalized**: `read`, `edit`, `write`, `bash`, `grep`, `find`, `ls`, `web_search`, `fetch` and `agent`,
+- **Tools are normalized**: `read`, `edit`, `write`, `bash`, `grep`, `find`, `ls`, `web_search`, `fetch`, `agent` and `message`,
   with the args of `otto.ToolArgs`, and others keep the agent's name and args. Exit codes, diffs (as `otto.DiffLine`s, not text
   with line numbers in it), file contents of reads and search results are the provider's job
 - **Prompts render once they're in the log**. Until then they show as queued in the footer
@@ -52,8 +52,7 @@ See `event.lua` for the fields
 
 A subagent is an `agent` tool, whose result is its answer when the turn waits for it. One in the background ends as a
 second result of its tool, with its report, like a command in the background does with its output. So the transcript
-only appends, and otto doesn't open subagents' sessions. What they change in the workspace is the agent's, see
-Tracking
+only appends, and otto doesn't open subagents' sessions
 
 - **Claude Code** adds the ends to the conversation like prompts (`<task-notification>`), with reports as messages
   from peers before them. Its stream reports them as `task_notification`, which waits for the turn that reads it,
@@ -90,7 +89,7 @@ No buffers and no `vim.ui`: a provider only translates. See `providers/init.lua`
   once, rather than again by each request it never answered. One that can't start, like an agent that isn't
   installed, raises out of `open`, which the view notifies, leaving the buffer without a view
 - **JSONL is read through `jsonl.lua`**, whose `decode` turns JSON's nulls into nil, for the processes, the session
-  files and the logs that otto follows as they grow, its history and otto-track's
+  files and the history log that otto follows as it grows
 - **The providers are listed in `uri.lua`** too, so that `plugin/otto.lua` names their buffers without loading them
 
 ## Session and view
@@ -107,26 +106,14 @@ A session doesn't need a buffer, and a buffer only shows a session
   creates the session's id, and reloading the files that changed on disk once it stops, like those the agent edited.
   The UI modules take views
 
-## Tracking
-
-With `track = true`, on Linux, agents run under `otto-track`, a Rust binary (`src/`) that puts a FUSE passthrough
-over the workspace in a user and mount namespace of its own, so every change the agent makes there, through its tools or
-its commands, passes through it. It records each in a store that every agent of the workspace shares: `log.jsonl`, a
-line per change, and `blobs/<hash>`, the contents, along with changes from outside, so each change has the right before
-
-- **`track.lua`** checks that the built binary speaks its protocol (`otto-track --protocol`, `PROTOCOL` in
-  `src/main.rs`, bumped with the CLI or the log's format), wraps the agent's command, and follows the log, keeping each
-  change of its agent (`changes`) with the running tool call of the session that made it (`TrackedAgent:call_of`), and
-  what files held before and after
-- **`ui/changes.lua`** shows them, as a unified diff or in the quickfix list with the agent's edits
-
 ## Renderer
 
 Two halves, so that the rules of the transcript don't touch a buffer
 
 - **`render/layout.lua`** is pure: events in, blocks out. A block has lines, highlights, sections that highlight as
   their language, targets, whether it folds, and the group it belongs to. Grouping tools under a summary, spacing by
-  the last block, locations in tool output, and "Worked for" notes live here
+  the last block, locations in tool output, markdown tables as borderless columns fitted to the window, and "Worked
+  for" notes live here
 - **`render/transcript.lua`** applies blocks by appending: extmarks, folds (with `render/folds.lua`), `undolevels`, the
   summaries of groups, and highlighting lazily, see `PLAN.md`. Transcripts keep all their lines: at 100,000 lines,
   typing, redrawing, scrolling, searching and folding take as long as at 10,000, and Neovim uses ~70MB
@@ -163,7 +150,6 @@ lua/otto/
   view.lua          -- shows a session in its buffer, and sends what's submitted
   buffers.lua       -- the views of open sessions, by buffer
   input.lua         -- the input below the transcript
-  track.lua         -- runs agents under otto-track, follows its log, and attributes changes to tool calls
   render/
     layout.lua
     transcript.lua
@@ -174,34 +160,26 @@ lua/otto/
     footer.lua      -- running tools, what the agent is doing, and queued prompts
     scroll.lua      -- keeps windows on the same lines of the input
     winbar.lua
-    commands.lua    -- otto's commands, which keymaps and the palette (<M-x>) run
+    commands.lua    -- otto's commands, which keymaps and the palette (<localleader><localleader>) run
     keymaps.lua     -- keys of the commands
+    lsp.lua         -- completes the agent's /commands and @paths in the input
     prompts.lua     -- the session's prompts: jumping and rewinding
     history.lua     -- of prompts, which <M-p> and <M-n> step through, its picker, and unsent prompts
     pick.lua        -- pickers in minibuffer.nvim, with notes, previews and actions, and of sessions
-    changes.lua     -- what tracked agents changed, as a diff or in the quickfix list
+    changes.lua     -- edits of the session in the quickfix list
 tests/
   lua/
     run.lua         -- runs the specs: nvim --headless --clean -l tests/lua/run.lua [filter]
     helpers.lua
     providers/, render/, ui/, *_spec.lua
                     -- specs, like the modules they test
-  common/           -- what otto-track's integration tests share
-  process.rs, files.rs, host.rs, recording.rs, ignores.rs
-                    -- otto-track over throwaway workspaces
-  otto.rs           -- runs track.lua
-  track.lua         -- otto's side of tracking, with a fake agent
-src/                -- otto-track, see `Cargo.toml`
 ```
 
 ## Testing
 
-`cargo test` runs otto-track's unit tests, and its integration tests in `tests/*.rs`, which run the wrapper over
-throwaway workspaces with the tools agents use, and `tests/track.lua` (through `otto.rs`) in headless Neovim with a fake
-agent, given blink.lib in `BLINK_LIB`. Without it, that test is skipped. `nvim --headless --clean -l tests/lua/run.lua
-[filter]` runs the specs in `tests/lua/`, of the decoders, the saved sessions, the log, the layout, the tools, the
-transcript, highlights, the buffer's input, folds, winbar, keymaps, footer, scrolling, history and prompts, the view over
-a fake agent, and the helpers, with records shaped like each agent's. `replay_<agent>_spec.lua` checks that a session
-replayed from its file gives the same events and blocks as live, for each agent, with the agent's own code over a fake
-process, and `<agent>_agent_spec.lua` what replay doesn't reach, like permissions. `rpc_spec.lua` runs a real process.
-Specs that need blink.lib are reported as skipped without it
+`nvim --headless --clean -l tests/lua/run.lua [filter]` runs the specs in `tests/lua/`, of the decoders, the saved
+sessions, the log, the layout, the tools, the transcript, highlights, the buffer's input, folds, winbar, keymaps,
+footer, scrolling, history and prompts, the view over a fake agent, and the helpers, with records shaped like each
+agent's. `replay_<agent>_spec.lua` checks that a session replayed from its file gives the same events and blocks as
+live, for each agent, with the agent's own code over a fake process, and `<agent>_agent_spec.lua` what replay doesn't
+reach, like permissions. `rpc_spec.lua` runs a real process. Specs that need blink.lib are reported as skipped without it

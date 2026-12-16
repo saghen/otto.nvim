@@ -23,6 +23,7 @@ M.body_indent = body_indent
 --- @field markdown? boolean Whether the lines highlight as markdown
 --- @field diff? { filetype?: string } Whether the lines below the header are a diff, and its file's
 --- @field highlights otto.BlockHighlight[]
+--- @field virt_lines? { index: integer, chunks: otto.Chunks }[] Below lines of the block, like the rules of tables
 --- @field targets otto.BlockTarget[] Locations that lines are about, which <CR> opens
 --- @field fold? boolean Whether the tool folds below its header
 --- @field group? { summary: otto.Chunks, first: boolean } Of the tool, which starts with its first tool
@@ -57,6 +58,7 @@ M.body_indent = body_indent
 --- @field last_kind? otto.BlockKind Kind of the last block, which spaces the next one
 --- @field group? { tools: string[], failed: integer } Tools since the last block of another kind
 --- @field calls table<string, otto.LayoutCall> Tool calls by id, until their result arrives
+--- @field width? integer Of the window's text, which tables fit
 local Layout = {}
 Layout.__index = Layout
 
@@ -174,6 +176,179 @@ local function thousands(tokens) return math.floor(tokens / 1000) .. 'k' end
 --- @param text string
 --- @return string[]
 local function split(text) return vim.split(text, '\n') end
+
+--- @param line string
+--- @return string[]? cells of a row of a markdown table
+local function table_row(line)
+  -- escaped pipes stay in their cell
+  local inner = line:gsub('\\|', '\0'):match('^%s*|(.-)|?%s*$')
+  if inner == nil then return end
+  return vim.tbl_map(function(cell) return (vim.trim(cell):gsub('%z', '|')) end, vim.split(inner, '|'))
+end
+
+--- Highlight groups of the cells that are only a word, in lowercase
+local table_words = {}
+for hl_group, words in pairs({
+  OttoTablePositive = 'yes true ok pass passed done ✓ ✔ ✅',
+  OttoTableNegative = 'no false fail failed ✗ ✘ ❌',
+  OttoTableEmpty = '- – — ? n/a na none null nil tbd unknown',
+}) do
+  for word in words:gmatch('%S+') do
+    table_words[word] = hl_group
+  end
+end
+
+--- @param cell string
+--- @return string? hl_group of what the cell holds, unless it's text
+local function table_cell_group(cell)
+  if table_words[cell:lower()] then return table_words[cell:lower()] end
+  if not cell:match('%d') then return end
+  for word in cell:gmatch('%S+') do
+    -- like "0.922", "~3.1B", "$1.3k", "12%" or "4x", and ranges like "~0.002 to 0.004"
+    if word ~= 'to' and not word:match('^[~<>]?[-+]?%$?%d[%d.,]*%a*%%?$') then return end
+  end
+  -- deltas by their sign
+  local sign = cell:match('^[~<>]?([-+])%S+$')
+  return sign == '+' and 'OttoTablePositive' or sign == '-' and 'OttoTableNegative' or 'OttoTableNumber'
+end
+
+--- Lines up the digits of columns of deltas, like "+0.003" above " 0.000"
+--- @param rows string[][] The first is the header
+--- @param delimiter string[]
+local function align_signs(rows, delimiter)
+  for column, dashes in ipairs(delimiter) do
+    local body = vim.list_slice(rows, 2)
+    local signed = vim.iter(body):any(function(row) return (row[column] or ''):match('^[-+]%d') ~= nil end)
+    for _, row in ipairs(signed and not dashes:match('^%-+:$') and body or {}) do
+      if row[column] and not row[column]:match('^[-+~]%S') then row[column] = ' ' .. row[column] end
+    end
+  end
+end
+
+--- @param cell string
+--- @param width integer
+--- @return string[] lines of the cell's words, up to the width unless a word is wider
+local function table_wrap(cell, width)
+  if vim.api.nvim_strwidth(cell) <= width then return { cell } end
+  local lines = {}
+  for word in cell:gmatch('%S+') do
+    local line = lines[#lines]
+    if line ~= nil and vim.api.nvim_strwidth(line .. ' ' .. word) <= width then
+      lines[#lines] = line .. ' ' .. word
+    else
+      table.insert(lines, word)
+    end
+  end
+  return lines
+end
+
+--- Adds the rows as columns two spaces apart, with the header and what the cells hold highlighted, and a rule below
+--- the header. Cells wrap below themselves to fit the width, or each row becomes a table of its own when the columns
+--- can't narrow enough
+--- @param rows string[][] The first is the header
+--- @param delimiter string[] Cells like "---", or "---:" for columns that align right
+--- @param max_width integer
+--- @param lines string[]
+--- @param highlights otto.BlockHighlight[]
+--- @param virt_lines { index: integer, chunks: otto.Chunks }[]
+local function table_lines(rows, delimiter, max_width, lines, highlights, virt_lines)
+  local widths, min_widths = {}, {}
+  local total = 2 * (#delimiter - 1)
+  for column in ipairs(delimiter) do
+    widths[column], min_widths[column] = 0, 0
+    for _, row in ipairs(rows) do
+      row[column] = row[column] or ''
+      widths[column] = math.max(widths[column], vim.api.nvim_strwidth(row[column]))
+      for word in row[column]:gmatch('%S+') do
+        min_widths[column] = math.max(min_widths[column], vim.api.nvim_strwidth(word))
+      end
+    end
+    total = total + widths[column]
+  end
+  -- the widest column narrows, down to its longest word, until the table fits
+  while total > max_width do
+    local widest
+    for column, width in ipairs(widths) do
+      if width > min_widths[column] and width > (widths[widest] or 0) then widest = column end
+    end
+    if widest == nil then break end
+    widths[widest] = widths[widest] - 1
+    total = total - 1
+  end
+  -- with the header as the first column
+  if total > max_width and #delimiter > 2 then
+    for r = 2, #rows do
+      if r > 2 then table.insert(lines, '') end
+      local record = vim.tbl_map(
+        function(column) return { rows[1][column], vim.trim(rows[r][column]) } end,
+        vim.fn.range(1, #delimiter)
+      )
+      table_lines(record, { '-', '-' }, max_width, lines, highlights, virt_lines)
+    end
+    return
+  end
+  for r, row in ipairs(rows) do
+    local cells, height = {}, 1
+    for column, width in ipairs(widths) do
+      cells[column] = table_wrap(row[column], width)
+      height = math.max(height, #cells[column])
+    end
+    for l = 1, height do
+      local line = ''
+      for column, width in ipairs(widths) do
+        local cell = cells[column][l] or ''
+        local pad = (' '):rep(width - vim.api.nvim_strwidth(cell))
+        local right = delimiter[column]:match('^%-+:$')
+        if right then line = line .. pad end
+        local text = vim.trim(cell)
+        local hl_group = r > 1 and #cells[column] == 1 and table_cell_group(text)
+        if hl_group then
+          local col = #line + #cell - #text
+          table.insert(highlights, { index = #lines, col = col, end_col = col + #text, hl_group = hl_group })
+        end
+        line = line .. cell .. (right and '' or pad) .. '  '
+      end
+      if r == 1 then table.insert(highlights, { index = #lines, col = 0, hl_group = 'OttoTableHeader' }) end
+      table.insert(lines, (line:gsub('%s+$', '')))
+    end
+    if r == 1 then
+      local rule = vim.tbl_map(function(width) return ('─'):rep(width) end, widths)
+      table.insert(virt_lines, { index = #lines - 1, chunks = { { table.concat(rule, '  '), 'OttoTableRule' } } })
+    end
+  end
+end
+
+--- Markdown tables as aligned columns without borders, outside of code blocks
+--- @param lines string[]
+--- @param max_width integer Of the tables
+--- @return string[] lines, otto.BlockHighlight[], { index: integer, chunks: otto.Chunks }[]
+local function tables(lines, max_width)
+  local out, highlights, virt_lines = {}, {}, {}
+  local fenced = false
+  local i = 1
+  while i <= #lines do
+    if lines[i]:match('^%s*```') then fenced = not fenced end
+    local header = not fenced and table_row(lines[i])
+    local delimiter = header and table_row(lines[i + 1] or '')
+    local is_table = delimiter
+      and #delimiter == #header
+      and vim.iter(delimiter):all(function(cell) return cell:match('^:?%-+:?$') ~= nil end)
+    if is_table then
+      local rows = { header }
+      i = i + 2
+      while i <= #lines and table_row(lines[i]) do
+        table.insert(rows, table_row(lines[i]))
+        i = i + 1
+      end
+      align_signs(rows, delimiter)
+      table_lines(rows, delimiter, max_width, out, highlights, virt_lines)
+    else
+      table.insert(out, lines[i])
+      i = i + 1
+    end
+  end
+  return out, highlights, virt_lines
+end
 
 --- Edits show their diff since that's what matters, with the changed lines highlighted, and the code as its language
 --- @param id string Of the call
@@ -295,7 +470,14 @@ function Layout:add(event)
   if event.type == 'user' then
     return self:block({ kind = 'user', lines = split(event.text), markdown = true })
   elseif event.type == 'text' then
-    return self:block({ kind = 'text', lines = split(event.text), markdown = true })
+    local lines, highlights, virt_lines = tables(split(event.text), self.width or math.huge)
+    return self:block({
+      kind = 'text',
+      lines = lines,
+      markdown = true,
+      highlights = highlights,
+      virt_lines = virt_lines,
+    })
   elseif event.type == 'error' then
     return self:block({ kind = 'error', lines = split(event.message) })
   elseif event.type == 'tool_call' then
