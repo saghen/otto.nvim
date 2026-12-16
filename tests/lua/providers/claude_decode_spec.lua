@@ -404,9 +404,9 @@ t.describe('subagents and the background', function()
     -- the answer, without its id
     { type = 'tool_result', id = 't1', ok = true, output = 'Looks good.' },
     { type = 'tool_call', id = 't2', tool = 'agent', args = agent_args },
-    { type = 'tool_result', id = 't2', ok = true, output = '', background = true },
+    { type = 'tool_result', id = 't2', ok = true, output = '' },
     { type = 'tool_call', id = 't3', tool = 'bash', args = bash_args },
-    { type = 'tool_result', id = 't3', ok = true, output = '', background = true },
+    { type = 'tool_result', id = 't3', ok = true, output = '' },
     { type = 'text', text = 'Started both.' },
     -- the report ends the turn like a prompt
     { type = 'turn_end', aborted = false, worked = true },

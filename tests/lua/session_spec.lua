@@ -7,7 +7,6 @@ if not pcall(require, 'blink.lib.config') then return t.skip('the config needs b
 local config = require('otto.config')
 local providers = require('otto.providers')
 local sessions = require('otto.session')
-local track = require('otto.track')
 
 providers.providers.fake = {
   name = 'fake',
@@ -32,35 +31,33 @@ local function open(session_uri, bufnr)
 end
 
 t.describe('config of its buffer', function()
-  local wrapped = {}
-  local start = track.start
-  track.start = function()
-    return {
-      wrap = function(_, cmd, on_host)
-        table.insert(wrapped, on_host)
-        return cmd
-      end,
-      stop = function() end,
-      catch_up = function() end,
-    }
-  end
-  local tracked = vim.api.nvim_create_buf(true, true)
+  local seen = {}
+  local real_pi = providers.providers.pi
+  providers.providers.pi = {
+    name = 'pi',
+    icon = 'p ',
+    open = function(_, opts)
+      table.insert(seen, opts.config.args)
+      return { replay = function() end, commands = function() return {} end, close = function() end }
+    end,
+  }
+  local custom = vim.api.nvim_create_buf(true, true)
   local other = vim.api.nvim_create_buf(true, true)
-  config.set({ track = true, on_host = { 'ssh' } }, { bufnr = tracked })
+  config.set({ providers = { pi = { args = { '--custom' } } } }, { bufnr = custom })
 
   vim.api.nvim_set_current_buf(other)
-  local session = open('fake://tracked', tracked)
-  t.check('rather than the current one', { session.tracked ~= nil, wrapped }, { true, { { 'ssh' } } })
+  local session = sessions.open('pi://custom', { bufnr = custom })
+  t.check('rather than the current one', seen, { { '--custom' } })
   session:close()
 
-  vim.api.nvim_set_current_buf(tracked)
-  session = open('fake://untracked', other)
-  t.check('of another buffer', session.tracked, nil)
+  vim.api.nvim_set_current_buf(custom)
+  session = sessions.open('pi://other', { bufnr = other })
+  t.check('of another buffer', seen[2], {})
   session:close()
-  session = open('fake://global')
-  t.check('or the global one', session.tracked, nil)
+  session = sessions.open('pi://global')
+  t.check('or the global one', seen[3], {})
   session:close()
-  track.start = start
+  providers.providers.pi = real_pi
 end)
 
 t.describe("an agent that can't start", function()
