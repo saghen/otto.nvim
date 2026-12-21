@@ -1,139 +1,175 @@
+local async = vim.async
+
 local M = {}
 
---- Error of what a closed agent never answers, which isn't notified since closing it was asked for
-M.closed = 'agent closed'
+local JSON_DECODE_OPTS = { luanil = { object = true } }
+local ERROR_MT = { __tostring = function(self) return self.message end }
 
+--- Build a structured error table (`{ kind, message, ... }`) with `__tostring`.
+--- @param kind string
 --- @param message string
---- @param level? integer
-function M.notify(message, level)
-  if message == M.closed then return end
-  vim.notify('otto: ' .. message, level or vim.log.levels.ERROR)
-end
-
---- Runs `fn` as a task, notifying its error
---- @param fn async fun()
-function M.run_task(fn)
-  -- detached, since a task started inside another would report its error twice, and be closed when the other fails
-  vim.async.run(fn):detach():on_complete(function(err)
-    if err ~= nil then M.notify(tostring(err)) end
-  end)
-end
-
---- `vim.ui.select` inside a task
---- @async
---- @param items any[]
---- @param opts table
---- @return any?
-function M.select(items, opts) return vim.async.await(3, vim.ui.select, items, opts) end
-
---- `vim.ui.input` inside a task
---- @async
---- @param opts table
---- @return string?
-function M.input(opts) return vim.async.await(2, vim.ui.input, opts) end
-
---- Awaits a function that takes a callback of an error and data, raising the error
---- @async
---- @param fn fun(callback: fun(err?: string, data?: any))
---- @return any
-function M.await(fn)
-  local err, data = vim.async.await(1, fn)
-  if err ~= nil then error(err, 0) end
-  return data
-end
-
---- What tasks wait for until it's set once, like the first response of an agent's process
---- @class otto.Ready
---- @field done boolean
---- @field err? string
---- @field value? any
---- @field waiting fun()[]
-local Ready = {}
-Ready.__index = Ready
-
---- @return otto.Ready
-function M.ready() return setmetatable({ done = false, waiting = {} }, Ready) end
-
---- @param err? string
---- @param value? any
-function Ready:set(err, value)
-  if self.done then return end
-  self.done, self.err, self.value = true, err, value
-  for _, resume in ipairs(self.waiting) do
-    resume()
+--- @param extra? { status?: integer, retry_after_ms?: integer }
+--- @return otto.llm.Error
+function M.error(kind, message, extra)
+  local err = { kind = kind, message = message }
+  if extra then
+    err.status, err.retry_after_ms = extra.status, extra.retry_after_ms
   end
-  self.waiting = {}
+  return setmetatable(err, ERROR_MT)
 end
 
+--- Wall-clock timestamp in epoch milliseconds (fast-event safe).
+--- @return integer
+function M.epoch_ms()
+  local sec, usec = vim.uv.gettimeofday()
+  return sec * 1000 + math.floor(usec / 1000)
+end
+
+--- Decode a JSON object/array string into a Lua table (`null` mapped to `nil`), or `nil` on error.
+--- @param str string
+--- @return table?
+function M.json_decode(str)
+  local ok, decoded = pcall(vim.json.decode, str, JSON_DECODE_OPTS)
+  return (ok and type(decoded) == 'table') and decoded or nil
+end
+
+--- Wrap `fn` so it executes at most once, releasing its reference after the first call.
+--- @generic T: function
+--- @param fn T
+--- @return T
+function M.once(fn)
+  return function(...)
+    if not fn then return end
+    local target = fn
+    fn = nil
+    return target(...)
+  end
+end
+
+--- Check whether the current `vim.async` task is closing or `err` is the `'closed'` sentinel.
+--- @param err? any
+--- @return boolean
+function M.is_closing(err) return async.is_closing() or err == 'closed' end
+
+--- Protected call that never swallows `vim.async` task cancellation (`'closed'`).
+--- @param fn function
+--- @param ... any
+--- @return boolean ok
+--- @return any ...
+function M.pcall(fn, ...)
+  local res = vim.F.pack_len(pcall(fn, ...))
+  if M.is_closing(not res[1] and res[2] or nil) then error('closed', 0) end
+  return vim.F.unpack_len(res)
+end
+
+--- Run `fn` (sync or async) and always invoke `cleanup()` before returning or rethrowing.
+--- @param fn function
+--- @param cleanup function
+--- @return any ...
+function M.finally(fn, cleanup)
+  local res = vim.F.pack_len(pcall(fn))
+  cleanup()
+  if not res[1] then error(res[2], 0) end
+  return unpack(res, 2, res.n)
+end
+
+--- Create a weak-value per-key async mutex returning `with_mutex(key, fn)`.
+--- @return async fun(key: any, fn: async fun(): ...): ...
+function M.keyed_mutex()
+  local locks = setmetatable({}, { __mode = 'v' }) --- @type table<any, vim.async.Semaphore>
+  return function(key, fn)
+    local lock = locks[key] or async.semaphore(1)
+    locks[key] = lock
+    return lock:with(fn)
+  end
+end
+
+--- Yield onto the main loop if currently executing inside a libuv fast-event callback.
 --- @async
---- @return any value Raising the error
-function Ready:await()
-  if not self.done then vim.async.await(1, function(resume) table.insert(self.waiting, resume) end) end
-  if self.err ~= nil then error(self.err, 0) end
-  return self.value
+function M.exit_fast_event()
+  if vim.in_fast_event() then async.await(vim.schedule) end
 end
 
---- @alias otto.Chunks { [1]: string, [2]: string?, filetype?: string }[] Text and highlight group pairs, like virtual
---- text, or text that highlights as its filetype
-
---- @param chunks otto.Chunks
---- @return string
-function M.join(chunks)
-  return vim.iter(chunks):map(function(chunk) return chunk[1] end):join('')
+--- Await a `vim.uv` callback API and exit fast-event context before returning.
+--- @async
+function M.uv(argc, fn, ...)
+  local res = vim.F.pack_len(async.await(argc, fn, ...))
+  M.exit_fast_event()
+  return vim.F.unpack_len(res)
 end
 
---- @param levels string[] Of the model
---- @return string[] the usual ones when the model has none
-function M.efforts(levels) return #levels > 0 and levels or { 'low', 'medium', 'high' } end
-
---- @param levels string[]
---- @param current? string
---- @return string the level after the current one
-function M.next_effort(levels, current) return levels[(vim.fn.index(levels, current) + 1) % #levels + 1] end
-
---- @param text string
---- @return string without the whitespace at its end, unlike `vim.trim`, which would shift the lines of file contents
-function M.trim_end(text) return text:match('^(.*%S)') or '' end
-
+--- Recursively create directory `path` with `mode` (default `0755`, fast-event safe).
 --- @param path string
---- @return string relative to the current folder, or the home folder
-function M.short_path(path) return vim.fn.fnamemodify(path, ':~:.') end
-
---- @param seconds integer
---- @return string like "2m 10s"
-function M.format_duration(seconds)
-  if seconds < 60 then return seconds .. 's' end
-  if seconds < 3600 then return ('%dm %ds'):format(math.floor(seconds / 60), seconds % 60) end
-  return ('%dh %dm'):format(math.floor(seconds / 3600), math.floor(seconds % 3600 / 60))
+--- @param mode? integer
+function M.mkdirp(path, mode)
+  if vim.uv.fs_stat(path) then return end
+  local parent = vim.fs.dirname(path)
+  if parent and parent ~= path then M.mkdirp(parent, mode) end
+  vim.uv.fs_mkdir(path, mode or 493) -- 0755
 end
 
-local age_units = { { 'mo', 30 * 86400 }, { 'w', 7 * 86400 }, { 'd', 86400 }, { 'h', 3600 }, { 'm', 60 } }
-
---- @param seconds integer
---- @return string like "4d"
-function M.format_age(seconds)
-  for _, unit in ipairs(age_units) do
-    if seconds >= unit[2] then return math.floor(seconds / unit[2]) .. unit[1] end
+--- Read a file synchronously via `vim.uv` (fast-event safe).
+--- @param path string
+--- @return string? content
+--- @return string? err
+function M.read_file(path)
+  local fd, open_err = vim.uv.fs_open(path, 'r', 420)
+  if not fd then return nil, open_err or ('cannot open ' .. path) end
+  local content, err
+  local stat, stat_err = vim.uv.fs_fstat(fd)
+  if not stat then
+    err = stat_err or ('cannot stat ' .. path)
+  elseif stat.type == 'directory' then
+    err = 'is a directory: ' .. path
+  elseif stat.size == 0 then
+    content = ''
+  else
+    content, err = vim.uv.fs_read(fd, stat.size, 0)
+    if not content then err = err or ('cannot read ' .. path) end
   end
-  return 'now'
+  vim.uv.fs_close(fd)
+  return content, err
 end
 
---- @param id string
---- @return boolean whether it's a UUID, like the ids of Claude Code's sessions and Codex's threads
-function M.is_uuid(id) return id:match('^%x+%-%x+%-%x+%-%x+%-%x+$') ~= nil end
+--- Write `content` to a unique `0600` temp file (`template` defaults into `os_tmpdir()` if relative).
+--- @param template string
+--- @param content string
+--- @param mode? integer
+--- @return string path
+function M.write_temp(template, content, mode)
+  if not template:find('/', 1, true) then template = (vim.uv.os_tmpdir() or '/tmp') .. '/' .. template end
+  local fd, path = assert(vim.uv.fs_mkstemp(template))
+  local err
+  if mode then
+    local ok, chmod_err = vim.uv.fs_chmod(path, mode)
+    if not ok then err = chmod_err end
+  end
+  if not err and #content > 0 then
+    local ok, write_err = vim.uv.fs_write(fd, content, 0)
+    if not ok then err = write_err end
+  end
+  vim.uv.fs_close(fd)
+  if err then
+    pcall(vim.uv.fs_unlink, path)
+    error(err, 0)
+  end
+  return path
+end
 
---- @return string random version 4 UUID
-function M.uuid()
-  local hex = vim.iter({ vim.uv.random(16):byte(1, 16) }):map(function(byte) return ('%02x'):format(byte) end):join('')
-  local variant = ('%x'):format(8 + tonumber(hex:sub(17, 17), 16) % 4)
-  return ('%s-%s-4%s-%s%s-%s'):format(
-    hex:sub(1, 8),
-    hex:sub(9, 12),
-    hex:sub(14, 16),
-    variant,
-    hex:sub(18, 20),
-    hex:sub(21)
-  )
+--- Atomically write `content` to `path` via `mkstemp` + `fs_rename`
+--- @param path string
+--- @param content string
+--- @param opts? { mode?: integer, dir_mode?: integer }
+function M.write_atomic(path, content, opts)
+  opts = opts or {}
+  local dir = vim.fs.dirname(path)
+  M.mkdirp(dir, opts.dir_mode)
+  local tmp_path = M.write_temp(dir .. '/.tmp-XXXXXX', content, opts.mode)
+  local ok, rename_err = vim.uv.fs_rename(tmp_path, path)
+  if not ok then
+    pcall(vim.uv.fs_unlink, tmp_path)
+    error(rename_err, 0)
+  end
 end
 
 return M
