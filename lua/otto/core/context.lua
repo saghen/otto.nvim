@@ -88,7 +88,7 @@ function M.build(events)
   if last_compaction then out[#out + 1] = { type = 'user', at = last_compaction.at, text = last_compaction.summary } end
 
   local pending_call_ids, is_pending_call, deferred_late_results = {}, {}, {}
-  local in_tool_call_batch = false
+  local in_assistant_step = false
   local last_timestamp = last_compaction and last_compaction.at or (events[start_idx] and events[start_idx].at or 0)
 
   local function flush_pending_calls()
@@ -106,7 +106,7 @@ function M.build(events)
       end
       pending_call_ids, is_pending_call = {}, {}
     end
-    in_tool_call_batch = false
+    in_assistant_step = false
     if #deferred_late_results > 0 then
       vim.list_extend(out, deferred_late_results)
       deferred_late_results = {}
@@ -120,28 +120,38 @@ function M.build(events)
 
     if ev_type == 'state' then
       if ev.model ~= nil then out[#out + 1] = { type = 'state', at = ev.at, model = ev.model } end
-    elseif ev_type == 'user' or ev_type == 'thinking' or ev_type == 'assistant' then
+    elseif ev_type == 'user' then
       flush_pending_calls()
       out[#out + 1] = ev
+    elseif ev_type == 'thinking' or ev_type == 'assistant' then
+      -- calls still pending here belong to an earlier step
+      if not in_assistant_step or next(is_pending_call) ~= nil then flush_pending_calls() end
+      in_assistant_step = true
+      -- thinking kept across a compaction is bound to the prefix the summary replaced
+      if ev_type == 'assistant' or i > (last_compaction_idx or 0) then out[#out + 1] = ev end
     elseif ev_type == 'custom' and ev.text ~= nil then
       flush_pending_calls()
       out[#out + 1] = { type = 'user', at = ev.at, text = ev.text }
     elseif ev_type == 'tool_call' then
-      if not in_tool_call_batch then flush_pending_calls() end
-      in_tool_call_batch = true
+      if not in_assistant_step then flush_pending_calls() end
+      in_assistant_step = true
       out[#out + 1] = ev
       if not is_pending_call[ev.id] then
         pending_call_ids[#pending_call_ids + 1] = ev.id
         is_pending_call[ev.id] = true
       end
+    elseif ev_type == 'usage' or ev_type == 'turn_end' then
+      in_assistant_step = false
+      if next(is_pending_call) == nil then flush_pending_calls() end
     elseif ev_type == 'tool_result' then
-      in_tool_call_batch = false
       if is_pending_call[ev.id] then
+        in_assistant_step = false
         is_pending_call[ev.id] = nil
         out[#out + 1] = ev
         if next(is_pending_call) == nil then flush_pending_calls() end
       else
-        local target = next(is_pending_call) ~= nil and deferred_late_results or out
+        -- a late result logged mid-step waits for the step to end
+        local target = (in_assistant_step or next(is_pending_call) ~= nil) and deferred_late_results or out
         target[#target + 1] = format_late_tool_result(ev, tool_names_by_id[ev.id])
       end
     end

@@ -6,6 +6,17 @@ local providers = require('otto.providers')
 local util = require('otto.util')
 
 local DEFAULT_BASE_URL = 'https://openrouter.ai/api/v1'
+local CHAT_ENDPOINT = '/api/v1/chat/completions'
+
+--- @param raw table
+--- @return boolean
+local function supports_chat(raw)
+  if vim.endswith(raw.id, ':batch') then return false end
+  if type(raw.endpoints) == 'table' and #raw.endpoints > 0 then
+    return vim.tbl_contains(raw.endpoints, CHAT_ENDPOINT)
+  end
+  return true
+end
 
 --- @param raw table
 --- @return otto.Model
@@ -43,13 +54,19 @@ return openai_chat.new({
   models = function(self, cred)
     local base_url = providers.resolve_base_url(self, cred, nil, DEFAULT_BASE_URL)
     local headers = providers.auth_headers(cred, { Accept = 'application/json' })
-    local res = http.request({ method = 'GET', url = base_url .. '/models', headers = headers })
+    local res = http.request({
+      method = 'GET',
+      url = base_url .. '/models?endpoints=' .. CHAT_ENDPOINT,
+      headers = headers,
+    })
     if res.status ~= 200 then error(('openrouter models failed (%d)'):format(res.status), 0) end
     local body = util.json_decode(res.body)
     if not body or type(body.data) ~= 'table' then return {} end
     local models = {}
     for _, item in ipairs(body.data) do
-      if type(item) == 'table' and type(item.id) == 'string' then models[#models + 1] = map_model(item) end
+      if type(item) == 'table' and type(item.id) == 'string' and supports_chat(item) then
+        models[#models + 1] = map_model(item)
+      end
     end
     return models
   end,

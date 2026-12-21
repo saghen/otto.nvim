@@ -1,5 +1,6 @@
 --- Internal buffer-aware file I/O helpers shared by `read`, `edit`, and `write` tools.
 
+local config = require('otto.config')
 local util = require('otto.util')
 
 local M = {}
@@ -32,6 +33,8 @@ local function find_loaded_buf(abs_path)
       if name ~= '' then
         local normalized_name = vim.fs.normalize(name)
         if normalized_name == abs_path or (vim.uv.fs_realpath(normalized_name) or normalized_name) == real_target then
+          -- reload if the file changed on disk, silent! skips vim's 1s pause on E211
+          vim.cmd('silent! checktime ' .. buf)
           return buf
         end
       end
@@ -93,7 +96,7 @@ local function patch_buf_lines(buf, new_lines)
   )
 end
 
---- Buffer-aware file write: patches loaded buffer + `:silent noautocmd write`, or writes via `vim.uv`.
+--- Buffer-aware file write: patches loaded buffer + `:silent noautocmd write` + `BufWritePost`, or writes via `vim.uv`.
 --- @async
 --- @param abs_path string
 --- @param content string
@@ -105,8 +108,15 @@ function M.write(abs_path, content)
   local buf = find_loaded_buf(abs_path)
   if buf then
     if not vim.bo[buf].modifiable then error(('buffer for %s is not modifiable'):format(abs_path), 0) end
+    if vim.bo[buf].modified and not config.tools.write_modified then
+      error(('buffer for %s has unsaved changes, ask the user to save or discard them'):format(abs_path), 0)
+    end
     patch_buf_lines(buf, M.split_lines(content))
-    vim.api.nvim_buf_call(buf, function() vim.cmd('silent noautocmd write') end)
+    vim.api.nvim_buf_call(buf, function()
+      vim.cmd('silent noautocmd write')
+      -- noautocmd skips format-on-save, but lsp didSave and signs still need the event
+      vim.api.nvim_exec_autocmds('BufWritePost', { buffer = buf, modeline = false })
+    end)
     return
   end
 

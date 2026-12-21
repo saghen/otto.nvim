@@ -113,6 +113,7 @@ local function parse_retry_after(headers)
 end
 
 local function extract_error_fields(payload, fallback)
+  if type(payload) == 'table' and type(payload[1]) == 'table' then payload = payload[1] end
   local err = type(payload.error) == 'table' and payload.error or payload
   local msg = type(err.message) == 'string' and err.message
     or type(payload.message) == 'string' and payload.message

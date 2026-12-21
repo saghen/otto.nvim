@@ -67,13 +67,15 @@ local function call_llm(sess)
   }
   if not hooks.run('context', sess, req) then return nil end
 
-  sess:emit({ type = 'status', status = 'thinking' })
+  sess:emit({ type = 'status', status = 'running' })
   return util.pcall(llm.call, req, function(ev)
     if ev.type == 'delta' then
       sess:emit({ type = 'status', status = ev.kind == 'thinking' and 'thinking' or 'running' })
     end
     sess:emit(ev)
-  end)
+  end, {
+    on_tool_start = function() sess:emit({ type = 'status', status = 'running' }) end,
+  })
 end
 
 --- Run the LLM + tool step loop until the model stops calling tools (and no steer requests another step).
@@ -134,24 +136,24 @@ function M.run(sess)
 
   local ok, err = pcall(function()
     async.await(vim.schedule)
-    local is_first_item = true
-    while #sess.queue.follow_up > 0 do
-      local item = table.remove(sess.queue.follow_up, 1)
-      if not is_first_item or #sess.queue.steer > 0 or #sess.queue.follow_up > 0 then
-        sess:emit({ type = 'queue', steer = sess.queue.steer, follow_up = sess.queue.follow_up })
-      end
-      is_first_item = false
+    while #sess.queue.steer + #sess.queue.follow_up > 0 do
+      -- a steer the previous turn never drained starts the next one
+      local item = table.remove(sess.queue.steer, 1) or table.remove(sess.queue.follow_up, 1)
+      sess:emit({ type = 'queue', steer = sess.queue.steer, follow_up = sess.queue.follow_up })
 
       local turn_start_ms = vim.uv.now()
       if queue.dispatch(sess, item, 'follow_up') then
         active_turn_start_ms = turn_start_ms
+        sess.turn_started_at = turn_start_ms
         run_steps(sess)
         active_turn_start_ms = nil
+        sess.turn_started_at = nil
         sess:emit({ type = 'turn_end', status = 'done', duration_ms = vim.uv.now() - turn_start_ms })
       end
     end
   end)
 
+  sess.turn_started_at = nil
   if sess._closed then return end
 
   if not ok then
@@ -165,6 +167,8 @@ function M.run(sess)
   end
 
   sess.task = nil
+  -- items enqueued while the task unwound need a new loop
+  if #sess.queue.steer + #sess.queue.follow_up > 0 then return sess:_start_loop() end
   sess:emit({ type = 'status', status = next(sess.background_tasks) ~= nil and 'waiting' or 'idle' })
 end
 

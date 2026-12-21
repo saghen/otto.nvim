@@ -22,8 +22,8 @@ local function encode_messages(events)
       local raw = ev.raw
       if raw and type(raw.redacted) == 'string' then
         append_block('assistant', { type = 'redacted_thinking', data = raw.redacted })
-      elseif ev.text and raw and type(raw.signature) == 'string' then
-        append_block('assistant', { type = 'thinking', thinking = ev.text, signature = raw.signature })
+      elseif raw and type(raw.signature) == 'string' then
+        append_block('assistant', { type = 'thinking', thinking = ev.text or '', signature = raw.signature })
       elseif ev.text and ev.text ~= '' then
         append_block('assistant', { type = 'text', text = '<thinking>\n' .. ev.text .. '\n</thinking>' })
       end
@@ -53,6 +53,9 @@ local function build_body(req, model)
     messages = encode_messages(req.events or {}),
     stream = true,
   }
+  -- breakpoint on the newest block so each step reads the prior conversation from cache
+  local last_message = body.messages[#body.messages]
+  if last_message then last_message.content[#last_message.content].cache_control = { type = 'ephemeral' } end
   local segments = providers.system_segments(req)
   if segments then
     local system_blocks = {}
@@ -72,7 +75,7 @@ local function build_body(req, model)
     body.tools = tools
   end
   if req.effort then
-    body.thinking = { type = 'adaptive' }
+    body.thinking = { type = 'adaptive', display = 'summarized' }
     body.output_config = { effort = req.effort }
   elseif req.temperature ~= nil then
     body.temperature = req.temperature

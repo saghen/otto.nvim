@@ -162,7 +162,6 @@ lua/otto/
     winbar.lua
     commands.lua    -- otto's commands, which keymaps and the palette (<localleader><localleader>) run
     keymaps.lua     -- keys of the commands
-    lsp.lua         -- completes the agent's /commands and @paths in the input
     prompts.lua     -- the session's prompts: jumping and rewinding
     history.lua     -- of prompts, which <M-p> and <M-n> step through, its picker, and unsent prompts
     pick.lua        -- pickers in minibuffer.nvim, with notes, previews and actions, and of sessions

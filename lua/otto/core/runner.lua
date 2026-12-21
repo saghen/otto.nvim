@@ -8,6 +8,11 @@ local util = require('otto.util')
 
 local M = {}
 
+-- invalid UTF-8 bytes become U+FFFD
+local lpeg = vim.lpeg
+local codepoint = lpeg.utfR(0, 0xD7FF) + lpeg.utfR(0xE000, 0x10FFFF)
+local scrub_utf8 = lpeg.Cs((codepoint + lpeg.P(1) / '\239\191\189') ^ 0)
+
 --- Shared tool result pipeline: validate -> `on_tool_result` -> central truncation -> `sess:emit(tool_result)`.
 --- @async
 local function finalize_tool_result(sess, call, args, res)
@@ -39,7 +44,8 @@ local function finalize_tool_result(sess, call, args, res)
     type = 'tool_result',
     id = call.id,
     status = res.status,
-    output = res.output,
+    -- the log is replayed in every request, so invalid UTF-8 must not enter it
+    output = res.output and scrub_utf8:match(res.output),
     details = res.details,
   })
 end
@@ -102,7 +108,12 @@ local function run_tool_call(sess, call)
   })
 
   if res == nil then
-    local ok, exec_result = util.pcall(tool.execute, tool, args, { session = sess, call_id = call.id, cwd = cwd })
+    local function on_output(chunk)
+      if type(chunk) ~= 'string' or chunk == '' or sess._closed then return end
+      sess:emit({ type = 'delta', kind = 'tool_result', id = call.id, text = scrub_utf8:match(chunk) })
+    end
+    local ok, exec_result =
+      util.pcall(tool.execute, tool, args, { session = sess, call_id = call.id, cwd = cwd, on_output = on_output })
     res = ok and exec_result or { status = 'error', output = tostring(exec_result) }
   end
 

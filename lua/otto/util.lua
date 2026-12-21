@@ -172,4 +172,101 @@ function M.write_atomic(path, content, opts)
   end
 end
 
+--- Notify the user with an `otto:` prefix (ignoring `'closed'` cancellations).
+--- @param message string
+--- @param level? integer
+function M.notify(message, level)
+  if message == 'closed' then return end
+  vim.notify('otto: ' .. message, level or vim.log.levels.ERROR)
+end
+
+--- Run `fn` in a detached async task, notifying on non-cancellation errors.
+--- @param fn async fun()
+--- @return vim.async.Task<any>
+function M.run_task(fn)
+  local task = async.run(fn):detach()
+  task:on_complete(function(err)
+    if err ~= nil and not M.is_closing(err) then M.notify(tostring(err)) end
+  end)
+  return task
+end
+
+--- Join `otto.Chunks` text segments into a plain string.
+--- @param chunks { [1]: string }[]
+--- @return string
+function M.join(chunks)
+  local out = {}
+  for i, chunk in ipairs(chunks) do
+    out[i] = chunk[1]
+  end
+  return table.concat(out)
+end
+
+--- Strip trailing whitespace without touching leading indentation.
+--- @param text string
+--- @return string
+function M.trim_end(text) return text:match('^(.*%S)') or '' end
+
+--- Truncate `text` to at most `max_width` display cells, appending `'…'` when shortened.
+--- @param text string
+--- @param max_width integer
+--- @return string
+function M.truncate_width(text, max_width)
+  if max_width <= 0 then return '' end
+  if vim.fn.strdisplaywidth(text) <= max_width then return text end
+  if max_width == 1 then return '…' end
+  local target = max_width - 1
+  local lo, hi = 0, vim.fn.strchars(text)
+  while lo < hi do
+    local mid = math.floor((lo + hi + 1) / 2)
+    if vim.fn.strdisplaywidth(vim.fn.strcharpart(text, 0, mid)) <= target then
+      lo = mid
+    else
+      hi = mid - 1
+    end
+  end
+  return M.trim_end(vim.fn.strcharpart(text, 0, lo)) .. '…'
+end
+
+--- Format `path` relative to cwd or home.
+--- @param path string
+--- @return string
+function M.short_path(path) return vim.fn.fnamemodify(path, ':~:.') end
+
+--- Format integer seconds as `"42s"`, `"2m 10s"`, or `"1h 5m"`.
+--- @param seconds integer
+--- @return string
+function M.format_duration(seconds)
+  seconds = math.max(math.floor(seconds), 0)
+  if seconds < 60 then return seconds .. 's' end
+  if seconds < 3600 then return ('%dm %ds'):format(math.floor(seconds / 60), seconds % 60) end
+  return ('%dh %dm'):format(math.floor(seconds / 3600), math.floor(seconds % 3600 / 60))
+end
+
+--- Format duration in milliseconds, rounding up to at least 1s (`"1s"`, `"42s"`, `"2m 10s"`, or `"1h 5m"`).
+--- @param ms number
+--- @return string
+function M.format_duration_ms(ms) return M.format_duration(math.max(math.ceil(ms / 1000), 1)) end
+
+local AGE_UNITS = { { 'mo', 30 * 86400 }, { 'w', 7 * 86400 }, { 'd', 86400 }, { 'h', 3600 }, { 'm', 60 } }
+
+--- Format age in seconds as `"now"`, `"5m"`, `"4d"`, etc.
+--- @param seconds integer
+--- @return string
+function M.format_age(seconds)
+  for _, unit in ipairs(AGE_UNITS) do
+    if seconds >= unit[2] then return math.floor(seconds / unit[2]) .. unit[1] end
+  end
+  return 'now'
+end
+
+--- Printable text width (excluding sign/fold/number columns) of the window displaying `bufnr`, or `nil` if hidden.
+--- @param bufnr integer
+--- @return integer?
+function M.win_text_width(bufnr)
+  local win = vim.fn.bufwinid(bufnr)
+  local info = win ~= -1 and vim.fn.getwininfo(win)[1] or nil
+  return info and (info.width - info.textoff) or nil
+end
+
 return M

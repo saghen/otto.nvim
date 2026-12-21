@@ -45,7 +45,7 @@ return {
 
     local stdout_pipe, stderr_pipe = assert(vim.uv.new_pipe(false)), assert(vim.uv.new_pipe(false))
     local chunks, open_pipes = {}, 2
-    local process_exited, exit_completed = false, false
+    local process_exited, exit_completed, in_background = false, false, false
     local exit_code, exit_signal, kill_timer, drain_timer, on_exit, process_handle, pid
 
     local function complete_exit()
@@ -100,6 +100,7 @@ return {
           return
         end
         chunks[#chunks + 1] = data
+        if not in_background and ctx.on_output then ctx.on_output(data) end
       end)
     end
 
@@ -187,6 +188,7 @@ return {
       if partial_output ~= '' then background_output = background_output .. '\nPartial output:\n' .. partial_output end
     end
 
+    in_background = true
     return {
       status = 'background',
       output = background_output,

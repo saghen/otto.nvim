@@ -6,6 +6,7 @@ local util = require('otto.util')
 --- @field session otto.Session
 --- @field call_id string
 --- @field cwd string
+--- @field on_output? fun(chunk: string)
 
 --- @class otto.tools.Result
 --- @field status 'ok' | 'error' | 'background'
@@ -33,6 +34,7 @@ local util = require('otto.util')
 --- @field description string
 --- @field parameters table
 --- @field parallel? boolean
+--- @field render? otto.ToolRenderer
 --- @field execute async fun(self: otto.Tool, args: table, ctx: otto.tools.Ctx): otto.tools.Result
 
 local M = {}

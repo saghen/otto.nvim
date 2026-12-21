@@ -9,7 +9,7 @@ local MODELS = {
     context_window = 1000000,
     max_output = 64000,
     efforts = { 'low', 'medium', 'high', 'max' },
-    pricing = { input = 15, output = 75, cache_read = 1.5, cache_write = 18.75 },
+    pricing = { input = 5, output = 25, cache_read = 0.5, cache_write = 6.25 },
   },
   {
     id = 'claude-sonnet-4-6',
@@ -22,8 +22,7 @@ local MODELS = {
     id = 'claude-haiku-4-5',
     context_window = 200000,
     max_output = 64000,
-    efforts = { 'low', 'medium', 'high' },
-    pricing = { input = 0.8, output = 4, cache_read = 0.08, cache_write = 1.0 },
+    pricing = { input = 1, output = 5, cache_read = 0.1, cache_write = 1.25 },
   },
 }
 

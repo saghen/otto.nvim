@@ -40,6 +40,7 @@ local util = require('otto.util')
 --- @alias otto.llm.Event
 --- | otto.store.Event
 --- | { type: 'delta', kind: 'thinking' | 'assistant', text: string }
+--- | { type: 'delta', kind: 'tool_result', id: string, text: string }
 --- | { type: 'retry', attempt: integer, max: integer, delay_ms: integer, err: otto.llm.Error }
 
 --- @class otto.llm.Request
@@ -65,6 +66,7 @@ local RETRYABLE_KINDS = { rate_limit = true, overloaded = true, network = true }
 
 local providers = {} --- @type table<string, otto.Provider>
 local model_cache = {} --- @type table<string, otto.Model[]>
+local resolved_cache = {} --- @type table<string, { base: otto.Model[]?, overrides: otto.Model[]?, list: otto.Model[], by_id: table<string, otto.Model> }>
 
 M.error = util.error
 
@@ -78,6 +80,7 @@ function M.register(provider)
   assert(type(provider) == 'table' and type(provider.id) == 'string', 'provider.id is required')
   providers[provider.id] = provider
   model_cache[provider.id] = nil
+  resolved_cache[provider.id] = nil
 end
 
 --- Get a registered provider with config overrides applied.
@@ -95,6 +98,44 @@ function M.get(provider_id)
   return merged
 end
 
+--- List all registered providers (with config overrides applied), sorted by id.
+--- @return otto.Provider[]
+function M.list()
+  local out = {}
+  for id in pairs(providers) do
+    out[#out + 1] = M.get(id)
+  end
+  table.sort(out, function(a, b) return a.id < b.id end)
+  return out
+end
+
+local function resolve_provider_models(provider, base_models)
+  local overrides = config.providers and config.providers[provider.id]
+  local override_models = (type(overrides) == 'table' and type(overrides.models) == 'table') and overrides.models or nil
+  local cached = resolved_cache[provider.id]
+  if cached and cached.base == base_models and cached.overrides == override_models then return cached end
+
+  local models, by_id, index_by_id = {}, {}, {} --- @type otto.Model[], table<string, otto.Model>, table<string, integer>
+  for _, list in ipairs({ type(base_models) == 'table' and base_models or {}, override_models or {} }) do
+    for _, model in ipairs(list) do
+      local idx = index_by_id[model.id]
+      local entry = idx and vim.tbl_deep_extend('force', {}, models[idx], model) or vim.tbl_extend('force', {}, model)
+      entry.provider_id = provider.id
+      if idx then
+        models[idx] = entry
+      else
+        models[#models + 1] = entry
+        index_by_id[model.id] = #models
+      end
+      by_id[model.id] = entry
+    end
+  end
+
+  local entry = { base = base_models, overrides = override_models, list = models, by_id = by_id }
+  resolved_cache[provider.id] = entry
+  return entry
+end
+
 local function fetch_provider_models(provider, refresh)
   local base_models
   if type(provider.models) == 'function' then
@@ -109,30 +150,7 @@ local function fetch_provider_models(provider, refresh)
   else
     base_models = type(provider.models) == 'table' and provider.models or {}
   end
-
-  local models, index_by_id = {}, {} --- @type otto.Model[], table<string, integer>
-  local function merge_model(model)
-    local idx = index_by_id[model.id]
-    local entry = idx and vim.tbl_deep_extend('force', {}, models[idx], model) or vim.tbl_extend('force', {}, model)
-    entry.provider_id = provider.id
-    if idx then
-      models[idx] = entry
-    else
-      models[#models + 1] = entry
-      index_by_id[model.id] = #models
-    end
-  end
-
-  for _, model in ipairs(base_models) do
-    merge_model(model)
-  end
-  local overrides = config.providers and config.providers[provider.id]
-  if type(overrides) == 'table' and type(overrides.models) == 'table' then
-    for _, model in ipairs(overrides.models) do
-      merge_model(model)
-    end
-  end
-  return models
+  return resolve_provider_models(provider, base_models)
 end
 
 --- List models across registered providers (or a single `opts.provider`).
@@ -145,11 +163,28 @@ function M.list_models(opts)
     or vim.tbl_keys(providers)
   table.sort(provider_ids)
 
+  local tasks = {} --- @type vim.async.Task<any>[]
+  for i, id in ipairs(provider_ids) do
+    local provider = M.get(id)
+    tasks[i] = async.run('otto.models.' .. id, function() return fetch_provider_models(provider, opts.refresh).list end)
+  end
   local models = {} --- @type otto.Model[]
-  for _, id in ipairs(provider_ids) do
-    vim.list_extend(models, fetch_provider_models(M.get(id), opts.refresh))
+  for _, task in ipairs(tasks) do
+    vim.list_extend(models, async.await(task))
   end
   return models
+end
+
+--- Synchronously look up a model definition from static lists or `model_cache` (never performs I/O).
+--- @param model_ref? string
+--- @return otto.Model?
+function M.cached_model(model_ref)
+  if type(model_ref) ~= 'string' then return nil end
+  local provider_id, model_id = model_ref:match('^([^/]+)/(.+)$')
+  local provider = provider_id and M.get(provider_id) or nil
+  if not provider then return nil end
+  local base = type(provider.models) == 'table' and provider.models or model_cache[provider.id]
+  return resolve_provider_models(provider, base).by_id[model_id]
 end
 
 --- Resolve a canonical `<provider_id>/<model_id>` reference to `(provider, model)`.
@@ -167,9 +202,8 @@ function M.resolve_model(model_ref)
   end
   local provider = M.get(provider_id)
   if not provider then error(M.error('invalid_request', ('unknown provider %q'):format(provider_id)), 0) end
-  for _, m in ipairs(fetch_provider_models(provider, false)) do
-    if m.id == model_id then return provider, m end
-  end
+  local found = fetch_provider_models(provider, false).by_id[model_id]
+  if found then return provider, found end
   error(M.error('invalid_request', ('unknown model %q for provider %q'):format(model_id, provider_id)), 0)
 end
 
@@ -244,8 +278,9 @@ end
 --- @async
 --- @param req otto.llm.Request
 --- @param on_event? fun(ev: otto.llm.Event)
+--- @param opts? { on_tool_start?: fun() }
 --- @return otto.store.Event[]
-function M.call(req, on_event)
+function M.call(req, on_event, opts)
   local provider, model = M.resolve_model(req.model)
   local cred = auth.get(provider)
   local provider_req = vim.tbl_extend('force', {}, req)
@@ -253,7 +288,7 @@ function M.call(req, on_event)
 
   local attempt, refreshed_auth = 0, false
   while true do
-    local stream = Stream.new(on_event)
+    local stream = Stream.new(on_event, opts)
     local ok, res = pcall(provider.call, provider, provider_req, model, cred, stream)
     if ok then return stream:finish(res, model) end
 

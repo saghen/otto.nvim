@@ -1,6 +1,7 @@
 --- Live session registry, lifecycle (`new`, `open`, `fork`, `get`, `list`), and `otto.Session` class.
 
 local async = vim.async
+local config = require('otto.config')
 local derived = require('otto.session.derived')
 local events = require('otto.session.events')
 local hooks = require('otto.core.hooks')
@@ -30,8 +31,10 @@ local util = require('otto.util')
 --- @class otto.Session
 --- @field id string
 --- @field parent? { id: string, tool_call_id: string }
+--- @field root_id? string
 --- @field events otto.store.Event[]
 --- @field status otto.session.Status
+--- @field turn_started_at? integer
 --- @field queue otto.session.Queue
 --- @field children table<string, otto.Session>
 --- @field task? vim.async.Task<any>
@@ -136,6 +139,14 @@ function Session:rename(name)
   self:_emit_state(function(ev) ev.name = name end)
 end
 
+function Session:_start_loop()
+  local task = async.run('otto.loop', loop.run, self):detach()
+  self.task = task
+  task:on_complete(function()
+    if self.task == task then self.task = nil end
+  end)
+end
+
 --- Enqueue a `QueueItem` (starts turn loop if idle, else appends to `steer` or `follow_up`).
 --- @param item otto.session.QueueItem
 --- @param mode? otto.session.QueueMode
@@ -146,11 +157,7 @@ function Session:enqueue(item, mode)
   target_queue[#target_queue + 1] = item
 
   if not has_task then
-    local task = async.run('otto.loop', loop.run, self):detach()
-    self.task = task
-    task:on_complete(function()
-      if self.task == task then self.task = nil end
-    end)
+    self:_start_loop()
   else
     self:emit({ type = 'queue', steer = self.queue.steer, follow_up = self.queue.follow_up })
   end
@@ -224,10 +231,21 @@ function Session:close()
   end
 end
 
+-- detached commands would outlive the editor
+vim.api.nvim_create_autocmd('VimLeavePre', {
+  group = vim.api.nvim_create_augroup('OttoSessionLeave', { clear = true }),
+  callback = function()
+    for _, sess in pairs(live_sessions) do
+      sess:close()
+    end
+  end,
+})
+
 local function make_session(id, fields)
   return setmetatable({
     id = id,
     parent = fields.parent,
+    root_id = fields.root_id,
     events = fields.events or {},
     status = 'idle',
     queue = { steer = {}, follow_up = {} },
@@ -265,11 +283,16 @@ function M.new(opts)
   local id = store.new_id()
   local cwd = vim.fs.normalize(opts.cwd or vim.fn.getcwd())
 
-  local resolved_model, resolved_effort = opts.model, opts.effort
+  local resolved_model = opts.model
+  local resolved_effort = opts.effort
+  if resolved_model == nil then
+    resolved_model = config.model
+    if resolved_effort == nil then resolved_effort = config.effort end
+  end
   if resolved_model ~= nil then resolved_effort = llm.resolve_effort(resolved_model, resolved_effort) end
 
   local writer = opts.persist ~= false and store.writer(id, { parent = opts.parent, root_id = opts.root_id }) or nil
-  local sess = make_session(id, { parent = opts.parent, writer = writer })
+  local sess = make_session(id, { parent = opts.parent, root_id = opts.root_id, writer = writer })
 
   sess:_emit_state(function(ev)
     ev.cwd, ev.name = cwd, opts.name
@@ -302,7 +325,12 @@ function M.open(id, root_id)
     end
 
     local writer = store.writer(id, { root_id = root_id, loaded = loaded })
-    local sess = make_session(id, { parent = loaded.header.parent, events = loaded.events, writer = writer })
+    local sess = make_session(id, {
+      parent = loaded.header.parent,
+      root_id = loaded.header.root_id or root_id,
+      events = loaded.events,
+      writer = writer,
+    })
     return start_session(sess, false)
   end)
 end

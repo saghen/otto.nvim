@@ -47,7 +47,12 @@ local function encode_contents(events)
   return contents
 end
 
-local function build_body(req)
+local function uses_thinking_budget(model)
+  local id = type(model) == 'table' and type(model.id) == 'string' and model.id:lower() or ''
+  return id:find('gemini%-2%.5') ~= nil
+end
+
+local function build_body(req, model)
   local body = { contents = encode_contents(req.events or {}) }
   local segments = providers.system_segments(req)
   if segments then
@@ -69,7 +74,11 @@ local function build_body(req)
   if req.max_tokens ~= nil then gen_config.maxOutputTokens = req.max_tokens end
   if req.temperature ~= nil then gen_config.temperature = req.temperature end
   if req.effort then
-    gen_config.thinkingConfig = { includeThoughts = true, thinkingBudget = THINKING_BUDGETS[req.effort] or 8192 }
+    if uses_thinking_budget(model) then
+      gen_config.thinkingConfig = { includeThoughts = true, thinkingBudget = THINKING_BUDGETS[req.effort] or 8192 }
+    else
+      gen_config.thinkingConfig = { includeThoughts = true, thinkingLevel = req.effort:upper() }
+    end
   end
   if next(gen_config) ~= nil then body.generationConfig = gen_config end
   return body

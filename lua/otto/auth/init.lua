@@ -11,8 +11,8 @@ local util = require('otto.util')
 --- @field meta? table
 
 --- @alias otto.auth.OAuthStep
---- | { kind: 'paste', url: string, prompt?: string, finish: async fun(input: string): otto.auth.Credential }
---- | { kind: 'poll',  url: string, code: string,    finish: async fun(): otto.auth.Credential }
+--- | { kind: 'paste', url: string, prompt?: string, notice?: string, finish: async fun(input: string): otto.auth.Credential }
+--- | { kind: 'poll',  url: string, code?: string,   notice?: string, finish: async fun(): otto.auth.Credential }
 
 --- @class otto.auth.OAuth
 --- @field start async fun(self: otto.auth.OAuth): otto.auth.OAuthStep
@@ -20,7 +20,7 @@ local util = require('otto.util')
 
 local M = {}
 
-local REFRESH_WINDOW_MS = 60 * 1000
+local REFRESH_WINDOW_MS = 5 * 60 * 1000
 local with_refresh_lock = util.keyed_mutex()
 local DEFAULT_ROOT = vim.fs.joinpath(vim.fn.stdpath('data'), 'otto', 'auth')
 

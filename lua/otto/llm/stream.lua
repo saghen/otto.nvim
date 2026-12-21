@@ -6,6 +6,7 @@ local USAGE_FIELDS = { 'input', 'output', 'cache_read', 'cache_write', 'cost' }
 
 --- @class otto.llm.Stream
 --- @field private _on_event? fun(ev: otto.llm.Event)
+--- @field private _on_tool_start? fun()
 --- @field private _events otto.store.Event[]
 --- @field private _has_emitted boolean
 --- @field private _pending_event? { type: 'thinking' | 'assistant', chunks: string[], started_ms?: integer, raw?: table }
@@ -16,10 +17,12 @@ local Stream = {}
 Stream.__index = Stream
 
 --- @param on_event? fun(ev: otto.llm.Event)
+--- @param opts? { on_tool_start?: fun() }
 --- @return otto.llm.Stream
-function Stream.new(on_event)
+function Stream.new(on_event, opts)
   return setmetatable({
     _on_event = on_event,
+    _on_tool_start = opts and opts.on_tool_start or nil,
     _events = {},
     _has_emitted = false,
     _pending_event = nil,
@@ -98,6 +101,7 @@ function Stream:tool_start(key, id, name, raw)
     call = { id = id, name = name, chunks = {}, raw = raw }
     self._tool_calls_by_key[key] = call
     self._tool_calls[#self._tool_calls + 1] = call
+    if self._on_tool_start then self._on_tool_start() end
   else
     if id and id ~= '' then call.id = id end
     if name and name ~= '' then call.name = name end
@@ -127,6 +131,7 @@ function Stream:tool_call(id, name, args, raw)
     args = type(args) == 'table' and args or {},
     raw = raw,
   }
+  if self._on_tool_start then self._on_tool_start() end
 end
 
 --- Merge partial usage counters.
