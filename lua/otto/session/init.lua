@@ -7,6 +7,7 @@ local events = require('otto.session.events')
 local hooks = require('otto.core.hooks')
 local llm = require('otto.llm')
 local loop = require('otto.core.loop')
+local queue = require('otto.core.queue')
 local store = require('otto.store')
 local util = require('otto.util')
 
@@ -172,41 +173,15 @@ function Session:_start_loop()
   end)
 end
 
---- Enqueue a `QueueItem` (starts turn loop if idle, else appends to `steer` or `follow_up`).
---- @param item otto.session.QueueItem
---- @param mode? otto.session.QueueMode
-function Session:enqueue(item, mode)
-  if self._closed then return end
-  local has_task = self.task ~= nil
-  local target_queue = (has_task and mode == 'steer') and self.queue.steer or self.queue.follow_up
-  target_queue[#target_queue + 1] = item
-
-  if not has_task then
-    self:_start_loop()
-  else
-    self:emit({ type = 'queue', steer = self.queue.steer, follow_up = self.queue.follow_up })
-  end
-end
-
-function Session:prompt(text, opts) self:enqueue({ type = 'prompt', data = { text = text } }, opts and opts.mode) end
-function Session:compact(opts) self:enqueue({ type = 'compact', data = opts }, opts and opts.mode) end
-
-function Session:set_queue(queue)
-  if queue.steer ~= nil then self.queue.steer = vim.deepcopy(queue.steer) end
-  if queue.follow_up ~= nil then self.queue.follow_up = vim.deepcopy(queue.follow_up) end
-  self:emit({ type = 'queue', steer = self.queue.steer, follow_up = self.queue.follow_up })
-end
+function Session:prompt(text, opts) self.queue:push({ type = 'prompt', data = { text = text } }, opts and opts.mode) end
+function Session:compact(opts) self.queue:push({ type = 'compact', data = opts }, opts and opts.mode) end
 
 --- Abort active turn (restoring queued items, leaving background tasks running) or cancel background tasks when idle.
 --- @return otto.session.QueueItem[] restored
 function Session:abort()
   if self.task ~= nil then
-    local restored = {} --- @type otto.session.QueueItem[]
-    vim.list_extend(restored, self.queue.steer)
-    vim.list_extend(restored, self.queue.follow_up)
-    self.queue = { steer = {}, follow_up = {} }
+    local restored = self.queue:drain(nil, { restore = true })
     self.task:close()
-    if #restored > 0 then self:emit({ type = 'queue', steer = {}, follow_up = {}, restored = restored }) end
     return restored
   end
 
@@ -267,13 +242,12 @@ vim.api.nvim_create_autocmd('VimLeavePre', {
 })
 
 local function make_session(id, fields)
-  return setmetatable({
+  local sess = setmetatable({
     id = id,
     parent = fields.parent,
     root_id = fields.root_id,
     events = fields.events or {},
     status = 'idle',
-    queue = { steer = {}, follow_up = {} },
     children = {},
     task = nil,
     background_tasks = {},
@@ -283,6 +257,13 @@ local function make_session(id, fields)
     _closed = false,
     _started = false,
   }, Session)
+  sess.queue = queue.new({
+    is_busy = function() return sess.task ~= nil end,
+    is_closed = function() return sess._closed end,
+    on_start = function() sess:_start_loop() end,
+    on_change = function(ev) sess:emit(ev) end,
+  })
+  return sess
 end
 
 --- Register `sess` in `live_sessions`, run `on_session` hooks (rolling back on error), and fire `OttoSessionStart`.

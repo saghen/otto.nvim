@@ -98,25 +98,6 @@ function M.take_back(view, texts)
   input.set(view.bufnr, table.concat(out, '\n'))
 end
 
---- Pop the newest queued `prompt` item (follow_up first, then steer) and return its text.
---- @param sess otto.Session
---- @return string?
-local function pop_queued_prompt(sess)
-  for _, key in ipairs({ 'follow_up', 'steer' }) do
-    local list = sess.queue[key]
-    for i = #list, 1, -1 do
-      if list[i].type == 'prompt' then
-        local text = type(list[i].data) == 'table' and list[i].data.text or ''
-        local updated = vim.deepcopy(list)
-        table.remove(updated, i)
-        sess:set_queue({ [key] = updated })
-        return text
-      end
-    end
-  end
-  return nil
-end
-
 --- @param view otto.View
 --- @param backward boolean
 local function jump_to_prompt(view, backward)
@@ -419,8 +400,11 @@ function M.register_builtins()
       palette = false,
       run = function(view)
         local count = vim.v.count1
-        local text = pop_queued_prompt(view.session)
-        if text ~= nil then return M.take_back(view, { text }) end
+        local item = view.session.queue:pop('prompt')
+        if item ~= nil then
+          local text = type(item.data) == 'table' and type(item.data.text) == 'string' and item.data.text or ''
+          return M.take_back(view, { text })
+        end
         history.step(view, count)
       end,
     },

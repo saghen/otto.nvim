@@ -136,10 +136,10 @@ function M.run(sess)
 
   local ok, err = pcall(function()
     async.await(vim.schedule)
-    while #sess.queue.steer + #sess.queue.follow_up > 0 do
+    while not sess.queue:is_empty() do
       -- a steer the previous turn never drained starts the next one
-      local item = table.remove(sess.queue.steer, 1) or table.remove(sess.queue.follow_up, 1)
-      sess:emit({ type = 'queue', steer = sess.queue.steer, follow_up = sess.queue.follow_up })
+      local item = sess.queue:shift()
+      if item == nil then break end
 
       local turn_start_ms = vim.uv.now()
       if queue.dispatch(sess, item, 'follow_up') then
@@ -168,7 +168,7 @@ function M.run(sess)
 
   sess.task = nil
   -- items enqueued while the task unwound need a new loop
-  if #sess.queue.steer + #sess.queue.follow_up > 0 then return sess:_start_loop() end
+  if not sess.queue:is_empty() then return sess:_start_loop() end
   sess:emit({ type = 'status', status = next(sess.background_tasks) ~= nil and 'waiting' or 'idle' })
 end
 

@@ -57,7 +57,7 @@ local function spawn_background_task(sess, call, args, finish)
     if sess.background_tasks[call.id] == task then sess.background_tasks[call.id] = nil end
   end
   local function enqueue_wake()
-    if not sess._closed then sess:enqueue({ type = 'wake', data = { event_idx = #sess.events } }) end
+    if not sess._closed then sess.queue:push({ type = 'wake', data = { event_idx = #sess.events } }) end
   end
 
   task = async
@@ -162,7 +162,7 @@ function M.run(sess, calls)
     end
 
     batch_start = batch_end + 1
-    if #sess.queue.steer > 0 then
+    if not sess.queue:is_empty('steer') then
       local should_interrupt = queue.should_interrupt(sess.queue.steer)
       if should_interrupt then
         for skip_idx = batch_start, #calls do

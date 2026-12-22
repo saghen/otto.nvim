@@ -1089,7 +1089,7 @@ h.scope('view lifecycle, footer/winbar registries, live bash output, abort resto
     })
     sess:emit({ type = 'tool_call', id = 'tc1', name = 'bash', args = { command = 'echo hi' } })
     sess:emit({ type = 'delta', kind = 'tool_result', id = 'tc1', text = '\27[32mhello\27[0m\nworld\n' })
-    sess:set_queue({
+    sess.queue:set({
       steer = { { type = 'prompt', data = { text = 'steer msg' } } },
       follow_up = { { type = 'compact', data = {} }, { type = 'wake', data = { event_idx = 1 } } },
     })
@@ -1121,7 +1121,7 @@ h.scope('view lifecycle, footer/winbar registries, live bash output, abort resto
 
     -- Running status after a prompt has a blank line after the prompt and sits directly above the separator
     sess:emit({ type = 'tool_result', id = 'tc1', status = 'ok', output = 'ok' })
-    sess:set_queue({ steer = {}, follow_up = {} })
+    sess.queue:set({ steer = {}, follow_up = {} })
     sess:emit({ type = 'user', text = 'Prompt' })
     sess:emit({ type = 'status', status = 'running' })
     view.footer:draw()

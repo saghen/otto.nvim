@@ -2,6 +2,7 @@
 
 local highlight = require('otto.view.render.highlight')
 local input = require('otto.view.input')
+local queue = require('otto.core.queue')
 local scroll = require('otto.view.ui.scroll')
 local tool = require('otto.view.render.tool')
 local util = require('otto.util')
@@ -90,27 +91,17 @@ local function chunks_to_virt_line(chunks)
   return line
 end
 
---- Format one `otto.session.QueueItem` into display lines.
+--- Format one `otto.session.QueueItem` into display lines via `otto.core.queue.format`.
 --- @param item otto.session.QueueItem
 --- @param follow_up boolean
 --- @return otto.Chunks[]
 local function format_queue_item(item, follow_up)
-  if item.type == 'wake' then return {} end
-  local lines = {}
+  local raw = queue.format(item)
+  if #raw == 0 then return {} end
+  local lines = {} --- @type otto.Chunks[]
   local tag = follow_up and '  follow-up' or ''
-  if item.type == 'prompt' then
-    local text = type(item.data) == 'table' and type(item.data.text) == 'string' and item.data.text or ''
-    for i, line in ipairs(vim.split(text, '\n', { plain = true })) do
-      table.insert(lines, { { line, 'OttoQueued' }, i == 1 and tag ~= '' and { tag, 'OttoQueued' } or nil })
-    end
-  elseif item.type == 'compact' then
-    local inst = type(item.data) == 'table' and type(item.data.instructions) == 'string' and item.data.instructions
-    local label = inst and inst ~= '' and ('[compact: %s]'):format(inst) or '[compact]'
-    table.insert(lines, { { label, 'OttoQueued' }, tag ~= '' and { tag, 'OttoQueued' } or nil })
-  else
-    local label = type(item.data) == 'table' and type(item.data.label) == 'string' and item.data.label
-      or ('[%s]'):format(tostring(item.type))
-    table.insert(lines, { { label, 'OttoQueued' }, tag ~= '' and { tag, 'OttoQueued' } or nil })
+  for i, line in ipairs(raw) do
+    table.insert(lines, { { line, 'OttoQueued' }, i == 1 and tag ~= '' and { tag, 'OttoQueued' } or nil })
   end
   return lines
 end
