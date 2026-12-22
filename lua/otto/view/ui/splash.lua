@@ -11,21 +11,21 @@ local M = {}
 
 --- @param val unknown
 --- @return string
-local function format_leader(val)
+local function resolve_leader(val)
   if type(val) ~= 'string' or val == '' then return '\\' end
   if val == ' ' then return '<Space>' end
   return val
 end
 
---- Expand `<LocalLeader>` and `<Leader>` in `lhs` using the user's configured leader globals.
+--- Expand `<localleader>` and `<leader>` in `lhs`
 --- @param lhs string
 --- @return string
 function M.format_lhs(lhs)
   return (
     lhs:gsub('<[^<>]+>', function(key)
       local lower = key:lower()
-      if lower == '<localleader>' then return format_leader(vim.g.maplocalleader) end
-      if lower == '<leader>' then return format_leader(vim.g.mapleader) end
+      if lower == '<localleader>' then return resolve_leader(vim.g.maplocalleader) end
+      if lower == '<leader>' then return resolve_leader(vim.g.mapleader) end
       return key
     end)
   )
