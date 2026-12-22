@@ -194,28 +194,6 @@ function Layout:_on_tool_result(ev)
   local args = call.args or {}
   local details = type(ev.details) == 'table' and ev.details or nil
 
-  -- Built-in `read`, `edit`, and `write` coalesce directly into the active tool group on success
-  if ev.status == 'ok' then
-    local path = details and type(details.path) == 'string' and details.path
-      or type(args.path) == 'string' and args.path
-      or nil
-    if path ~= nil then
-      if call.name == 'read' then
-        return self:_add_to_group(function(g) g:add_read(path, args, details, call_record, seq) end)
-      elseif call.name == 'edit' or call.name == 'write' then
-        local diff_str = details and type(details.diff) == 'string' and details.diff or nil
-        local parsed = diff_str and diff_str ~= '' and diff.parse(diff_str) or nil
-        if parsed and #parsed > 0 then
-          return self:_add_to_group(function(g) g:add_edit(path, parsed, nil, call_record, seq) end)
-        elseif call.name == 'write' then
-          local content = type(args.content) == 'string' and args.content or ''
-          local lines = content == '' and {} or split_lines((content:gsub('\n$', '')))
-          return self:_add_to_group(function(g) g:add_edit(path, nil, lines, call_record, seq) end)
-        end
-      end
-    end
-  end
-
   local renderer = render.get_tool(call.name)
   local rendered
   if renderer and renderer.result then
@@ -223,6 +201,16 @@ function Layout:_on_tool_result(ev)
     if ok then rendered = res end
   end
   if rendered == nil and renderer and renderer.result then return {} end
+
+  if rendered and rendered.read ~= nil then
+    return self:_add_to_group(function(g) g:add_read(rendered.read, call_record, seq) end)
+  end
+
+  if rendered and rendered.created ~= nil then
+    return self:_add_to_group(
+      function(g) g:add_edit(rendered.created.path, nil, rendered.created.lines, call_record, seq) end
+    )
+  end
 
   if rendered and rendered.diff ~= nil then
     local diff_lines = type(rendered.diff) == 'string' and diff.parse(rendered.diff) or rendered.diff
@@ -235,17 +223,13 @@ function Layout:_on_tool_result(ev)
     end
   end
 
-  local header, sections, targets, standalone
-  if rendered then
-    header, sections, targets, standalone =
-      rendered.header or tool.header(call), rendered.sections or {}, rendered.targets, rendered.standalone
-  else
-    local lines = ev.output and ev.output ~= '' and split_lines(ev.output) or {}
-    header = tool.append_status(tool.header(call), ev, lines[1])
-    sections = #lines > 0 and { tool.section(lines) } or {}
-  end
-
+  rendered = rendered or tool.default_result(call, ev)
+  local header = rendered.header or tool.header(call)
+  local sections = rendered.sections or {}
+  local targets = rendered.targets
+  local standalone = rendered.standalone
   if standalone == nil then standalone = renderer and renderer.standalone == true or false end
+
   local exit_code = details and tonumber(details.exit_code) or nil
   local failed = ev.status == 'error' or (exit_code ~= nil and exit_code ~= 0)
   if standalone then
@@ -256,7 +240,7 @@ function Layout:_on_tool_result(ev)
   return self:_add_to_group(function(g)
     if failed then
       g:add_failure(item, seq)
-    elseif call.name == 'bash' then
+    elseif renderer and renderer.group == 'command' then
       g:add_command(item, seq)
     else
       g:add_tool(call.name, item, seq)

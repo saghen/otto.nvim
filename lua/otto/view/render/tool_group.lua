@@ -40,7 +40,7 @@ local DEFAULT_THINKING_WIDTH = 100
 --- @field duration_ms integer
 
 --- @alias otto.GroupRecord
---- | { kind: 'read', seq: integer, path: string, args: table, details?: table, call: otto.BlockCall }
+--- | { kind: 'read', seq: integer, path: string, first?: integer, last?: integer, total_lines?: integer, call: otto.BlockCall }
 --- | { kind: 'edit', seq: integer, path: string, diff?: otto.DiffLine[], lines?: string[], call: otto.BlockCall }
 --- | { kind: 'command', seq: integer, item: otto.ToolItem }
 --- | { kind: 'failure', seq: integer, item: otto.ToolItem }
@@ -132,10 +132,10 @@ local function format_read_ranges(entry)
   return chunks, merged[1].first
 end
 
---- Merge one raw read record into `(list, by_path)`.
+--- Merge one read record into `(list, by_path)`.
 --- @param list otto.ReadEntry[]
 --- @param by_path table<string, otto.ReadEntry>
---- @param rec { path: string, args: table, details?: table, call: otto.BlockCall }
+--- @param rec { path: string, first?: integer, last?: integer, total_lines?: integer, call: otto.BlockCall }
 local function merge_read(list, by_path, rec)
   local short = display_path(rec.path)
   local entry = by_path[short]
@@ -144,20 +144,8 @@ local function merge_read(list, by_path, rec)
     by_path[short] = entry
     table.insert(list, entry)
   end
-
-  local args, details = rec.args, rec.details
-  local arg_offset, arg_limit = tonumber(args.offset), tonumber(args.limit)
-  local det_offset = details and tonumber(details.offset) or nil
-  local det_lines = details and tonumber(details.lines_read) or nil
-  local det_total = details and tonumber(details.total_lines) or nil
-  if det_total and det_total > 0 then entry.total_lines = det_total end
-
-  if det_offset and det_lines and det_lines > 0 then
-    table.insert(entry.ranges, { first = det_offset, last = det_offset + det_lines - 1 })
-  elseif arg_offset ~= nil or arg_limit ~= nil then
-    local first = arg_offset or 1
-    table.insert(entry.ranges, { first = first, last = arg_limit and (first + arg_limit - 1) or nil })
-  end
+  if rec.total_lines and rec.total_lines > 0 then entry.total_lines = rec.total_lines end
+  if rec.first ~= nil then table.insert(entry.ranges, { first = rec.first, last = rec.last }) end
 end
 
 --- Merge one raw edit/write record into `(list, by_path)`.
@@ -197,19 +185,18 @@ local function merge_edit(list, by_path, rec)
   end
 end
 
---- Record a succeeded `read` call into the group.
---- @param path string
---- @param args table
---- @param details? table
+--- Record a succeeded `read` result into the group.
+--- @param read otto.ReadResult
 --- @param call_record otto.BlockCall
 --- @param seq? integer
-function ToolGroup:add_read(path, args, details, call_record, seq)
+function ToolGroup:add_read(read, call_record, seq)
   table.insert(self.records, {
     kind = 'read',
     seq = seq or (#self.records + 1),
-    path = path,
-    args = args,
-    details = details,
+    path = read.path,
+    first = read.first,
+    last = read.last,
+    total_lines = read.total_lines,
     call = call_record,
   })
 end

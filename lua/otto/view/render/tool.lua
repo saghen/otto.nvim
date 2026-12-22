@@ -162,6 +162,38 @@ local function bash_output_section(command, text)
   return section
 end
 
+--- Generic fallback render result for tools without custom output formatting (or on error).
+--- @param call { name: string, args: table }
+--- @param ev table
+--- @return otto.RenderResult
+function M.default_result(call, ev)
+  local lines = ev.output and ev.output ~= '' and vim.split(ev.output, '\n', { plain = true }) or {}
+  return {
+    header = M.append_status(M.header(call), ev, lines[1]),
+    sections = #lines > 0 and { M.section(lines) } or {},
+  }
+end
+
+--- @param call { args?: table }
+--- @param ev table
+--- @return string?
+local function resolve_result_path(call, ev)
+  local args = call.args or {}
+  local details = type(ev.details) == 'table' and ev.details or nil
+  return details and type(details.path) == 'string' and details.path or type(args.path) == 'string' and args.path or nil
+end
+
+--- @param ev table
+--- @param ctx otto.RenderCtx
+--- @return otto.DiffLine[]?
+local function parse_details_diff(ev, ctx)
+  local details = type(ev.details) == 'table' and ev.details or nil
+  local diff_str = details and type(details.diff) == 'string' and details.diff or nil
+  if not diff_str or diff_str == '' then return nil end
+  local parsed = ctx.parse_diff(diff_str)
+  return #parsed > 0 and parsed or nil
+end
+
 local builtins_registered = false
 
 --- Register built-in tool renderers (`read`, `edit`, `write`, `bash`) through `otto.view.render`.
@@ -182,13 +214,68 @@ function M.register_builtins()
       end
       return M.path_header('read', first_line(util.short_path(args.path)), suffix)
     end,
+    result = function(call, ev)
+      if ev.status ~= 'ok' then return M.default_result(call, ev) end
+      local path = resolve_result_path(call, ev)
+      if path == nil then return M.default_result(call, ev) end
+      local args = call.args or {}
+      local details = type(ev.details) == 'table' and ev.details or nil
+      local arg_offset, arg_limit = tonumber(args.offset), tonumber(args.limit)
+      local det_offset = details and tonumber(details.offset) or nil
+      local det_lines = details and tonumber(details.lines_read) or nil
+      local det_total = details and tonumber(details.total_lines) or nil
+
+      local first, last
+      if det_offset and det_lines and det_lines > 0 then
+        first, last = det_offset, det_offset + det_lines - 1
+      elseif arg_offset ~= nil or arg_limit ~= nil then
+        first = arg_offset or 1
+        last = arg_limit and (first + arg_limit - 1) or nil
+      end
+      return {
+        read = {
+          path = path,
+          first = first,
+          last = last,
+          total_lines = det_total and det_total > 0 and det_total or nil,
+        },
+      }
+    end,
   })
 
-  render.register_tool('edit', { summary = 'edited %d file' })
-  render.register_tool('write', { summary = 'wrote %d file' })
+  render.register_tool('edit', {
+    summary = 'edited %d file',
+    result = function(call, ev, ctx)
+      if ev.status == 'ok' then
+        local path = resolve_result_path(call, ev)
+        local parsed = path and parse_details_diff(ev, ctx) or nil
+        if parsed then return { diff = parsed, diff_path = path } end
+      end
+      return M.default_result(call, ev)
+    end,
+  })
+
+  render.register_tool('write', {
+    summary = 'wrote %d file',
+    result = function(call, ev, ctx)
+      if ev.status == 'ok' then
+        local path = resolve_result_path(call, ev)
+        if path ~= nil then
+          local parsed = parse_details_diff(ev, ctx)
+          if parsed then return { diff = parsed, diff_path = path } end
+          local args = call.args or {}
+          local content = type(args.content) == 'string' and args.content or ''
+          local lines = content == '' and {} or vim.split((content:gsub('\n$', '')), '\n', { plain = true })
+          return { created = { path = path, lines = lines } }
+        end
+      end
+      return M.default_result(call, ev)
+    end,
+  })
 
   render.register_tool('bash', {
     summary = 'ran %d command',
+    group = 'command',
     header = function(call)
       local args = call.args or {}
       local trimmed = type(args.command) == 'string' and vim.trim(args.command) or nil

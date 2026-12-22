@@ -423,6 +423,38 @@ h.scope(
     h.check('standalone failed tool is folded by default', #sf_ops[1].block.folds, 1)
     render.unregister_tool('standalone_fail_test')
 
+    -- Custom tools can return RenderResult.read / RenderResult.created to coalesce into ToolGroup,
+    -- and overriding built-in `read` via render.register_tool takes effect
+    local custom_lay = layout.new({ thinking = 'collapsed' })
+    render.register_tool('custom_read_test', {
+      result = function() return { read = { path = 'lua/custom.lua', first = 5, last = 20 } } end,
+    })
+    render.register_tool('custom_create_test', {
+      result = function() return { created = { path = 'lua/new_custom.lua', lines = { 'a', 'b' } } } end,
+    })
+    custom_lay:add({ type = 'tool_call', id = 'cr1', name = 'custom_read_test', args = {}, at = 1 })
+    custom_lay:add({ type = 'tool_result', id = 'cr1', status = 'ok', output = '', at = 2 })
+    custom_lay:add({ type = 'tool_call', id = 'cc1', name = 'custom_create_test', args = {}, at = 3 })
+    local cc_ops = custom_lay:add({ type = 'tool_result', id = 'cc1', status = 'ok', output = '', at = 4 })
+    h.ok(
+      'custom read & created coalesce into unified ToolGroup summary',
+      cc_ops[1].block.lines[1]:find('wrote 1 file', 1, true) ~= nil
+        and cc_ops[1].block.lines[1]:find('read 1 file', 1, true) ~= nil
+    )
+    render.unregister_tool('custom_read_test')
+    render.unregister_tool('custom_create_test')
+
+    local prev_read_renderer = render.get_tool('read')
+    render.register_tool('read', {
+      standalone = true,
+      result = function() return { header = { { 'custom_read_override', 'OttoToolName' } }, sections = {} } end,
+    })
+    local ov_lay = layout.new({ thinking = 'collapsed' })
+    ov_lay:add({ type = 'tool_call', id = 'ov1', name = 'read', args = { path = 'lua/a.lua' }, at = 1 })
+    local ov_ops = ov_lay:add({ type = 'tool_result', id = 'ov1', status = 'ok', output = 'x', at = 2 })
+    h.check('overriding built-in read renderer works', ov_ops[1].block.lines[1], 'custom_read_override')
+    render.register_tool('read', prev_read_renderer)
+
     -- bash background keeps call open across turn_end, late final result resolves call
     lay:add({
       type = 'tool_call',

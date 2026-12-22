@@ -30,9 +30,21 @@ local tools = require('otto.tools')
 --- @field parse_diff fun(unified: string): otto.DiffLine[]
 --- @field format_duration fun(seconds: integer): string
 
+--- @class otto.ReadResult
+--- @field path string
+--- @field first? integer
+--- @field last? integer
+--- @field total_lines? integer
+
+--- @class otto.CreatedResult
+--- @field path string
+--- @field lines string[]
+
 --- @class otto.RenderResult
 --- @field header? otto.Chunks
 --- @field sections? otto.Section[]
+--- @field read? otto.ReadResult
+--- @field created? otto.CreatedResult
 --- @field diff? string | otto.DiffLine[]
 --- @field diff_path? string
 --- @field standalone? boolean
@@ -42,6 +54,7 @@ local tools = require('otto.tools')
 --- @class otto.ToolRenderer
 --- @field summary? string
 --- @field standalone? boolean
+--- @field group? 'command'
 --- @field header? fun(call: otto.PendingCall): otto.Chunks
 --- @field result? fun(call: otto.PendingCall, ev: table, ctx: otto.RenderCtx): otto.RenderResult?
 
