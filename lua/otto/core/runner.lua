@@ -11,7 +11,7 @@ local M = {}
 -- invalid UTF-8 bytes become U+FFFD
 local lpeg = vim.lpeg
 local codepoint = lpeg.utfR(0, 0xD7FF) + lpeg.utfR(0xE000, 0x10FFFF)
-local scrub_utf8 = lpeg.Cs((codepoint + lpeg.P(1) / '\239\191\189') ^ 0)
+local scrub_utf8 = lpeg.Cs((lpeg.R('\0\127') ^ 1 + codepoint ^ 1 + lpeg.P(1) / '\239\191\189') ^ 0)
 
 --- Shared tool result pipeline: validate -> `on_tool_result` -> central truncation -> `sess:emit(tool_result)`.
 --- @async

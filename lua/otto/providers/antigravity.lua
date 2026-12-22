@@ -60,7 +60,6 @@ local function resolve_client()
   local cfg = config.providers and config.providers.antigravity or nil
   local client_id = (cfg and cfg.client_id) or vim.env.OTTO_GOOGLE_CLIENT_ID
   local client_secret = (cfg and cfg.client_secret) or vim.env.OTTO_GOOGLE_CLIENT_SECRET
-  vim.print(client_id, client_secret)
   if type(client_id) ~= 'string' or client_id == '' or type(client_secret) ~= 'string' or client_secret == '' then
     error('Google OAuth client not configured: set OTTO_GOOGLE_CLIENT_ID and OTTO_GOOGLE_CLIENT_SECRET', 0)
   end

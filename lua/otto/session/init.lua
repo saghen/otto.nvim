@@ -53,6 +53,28 @@ local M = {}
 local live_sessions = {} --- @type table<string, otto.Session>
 local with_open_lock = util.keyed_mutex()
 
+local function prefs_path() return vim.fs.joinpath(vim.fn.stdpath('state'), 'otto', 'model.json') end
+
+--- @return { model: string, effort?: string }?
+local function load_model_prefs()
+  local content = util.read_file(prefs_path())
+  if not content or content == '' then return nil end
+  local decoded = util.json_decode(content)
+  if not decoded or type(decoded.model) ~= 'string' then return nil end
+  return {
+    model = decoded.model,
+    effort = type(decoded.effort) == 'string' and decoded.effort or nil,
+  }
+end
+
+--- @async
+--- @param model_ref string
+--- @param effort? string
+local function save_model_prefs(model_ref, effort)
+  util.exit_fast_event()
+  pcall(util.write_atomic, prefs_path(), vim.json.encode({ model = model_ref, effort = effort }))
+end
+
 function Session:_derived_state() return derived.sync(self._derived, self.events) end
 
 function Session:cwd() return self:_derived_state().cwd end
@@ -122,6 +144,9 @@ function Session:set_model(model_ref, effort)
   self:_emit_state(function(ev)
     ev.model, ev.effort = model_ref, resolved_effort
   end)
+  if not self._closed and self.parent == nil and self._writer ~= nil then
+    save_model_prefs(model_ref, resolved_effort)
+  end
 end
 
 --- @param system? string[]
@@ -286,10 +311,26 @@ function M.new(opts)
   local resolved_model = opts.model
   local resolved_effort = opts.effort
   if resolved_model == nil then
-    resolved_model = config.model
-    if resolved_effort == nil then resolved_effort = config.effort end
+    local saved = load_model_prefs()
+    if saved then
+      local ok, eff = util.pcall(llm.resolve_effort, saved.model, resolved_effort or saved.effort)
+      if ok then
+        resolved_model, resolved_effort = saved.model, eff
+      elseif resolved_effort == nil and saved.effort ~= nil then
+        local ok_model, eff_model = util.pcall(llm.resolve_effort, saved.model, nil)
+        if ok_model then
+          resolved_model, resolved_effort = saved.model, eff_model
+        end
+      end
+    end
+    if resolved_model == nil then
+      resolved_model = config.model
+      if resolved_effort == nil then resolved_effort = config.effort end
+      if resolved_model ~= nil then resolved_effort = llm.resolve_effort(resolved_model, resolved_effort) end
+    end
+  else
+    resolved_effort = llm.resolve_effort(resolved_model, resolved_effort)
   end
-  if resolved_model ~= nil then resolved_effort = llm.resolve_effort(resolved_model, resolved_effort) end
 
   local writer = opts.persist ~= false and store.writer(id, { parent = opts.parent, root_id = opts.root_id }) or nil
   local sess = make_session(id, { parent = opts.parent, root_id = opts.root_id, writer = writer })

@@ -49,7 +49,7 @@ local function parse_header_block(raw)
 end
 
 local function new_sse_framer(on_sse)
-  local buf, event_name, data_lines = '', nil, {}
+  local buf_parts, event_name, data_lines = {}, nil, {}
 
   local function dispatch_event()
     if #data_lines > 0 then
@@ -77,15 +77,21 @@ local function new_sse_framer(on_sse)
   end
 
   return function(chunk)
-    buf = buf .. chunk
+    local nl = chunk:find('\n', 1, true)
+    if not nl then
+      if #chunk > 0 then buf_parts[#buf_parts + 1] = chunk end
+      return
+    end
+    local buf = #buf_parts > 0 and (table.concat(buf_parts) .. chunk) or chunk
+    buf_parts = {}
     local pos = 1
     while true do
-      local nl = buf:find('\n', pos, true)
+      nl = buf:find('\n', pos, true)
       if not nl then break end
       parse_line(buf:sub(pos, nl - 1))
       pos = nl + 1
     end
-    if pos > 1 then buf = buf:sub(pos) end
+    if pos <= #buf then buf_parts[1] = buf:sub(pos) end
   end
 end
 

@@ -26,10 +26,8 @@ return {
     local content, err = fs.read(abs_path)
     if content == nil then return { status = 'error', output = err } end
 
-    local lines = fs.split_lines(content)
-    local total_lines = #lines
-    local offset = math.max(1, math.floor(tonumber(args.offset) or 1))
-    if total_lines == 0 then
+    local len = #content
+    if len == 0 then
       return {
         status = 'ok',
         output = '(empty file)',
@@ -37,19 +35,31 @@ return {
         truncate = false,
       }
     end
+
+    local offset = math.max(1, math.floor(tonumber(args.offset) or 1))
+    local limit = args.limit and math.max(1, math.floor(tonumber(args.limit) or 0)) or MAX_LINES
+    local last_line = offset + math.min(limit, MAX_LINES) - 1
+    local effective_end = content:byte(len) == 10 and (len - 1) or len
+
+    local formatted, pos, total_lines = {}, 1, 0 --- @type string[], integer, integer
+    while true do
+      local nl = content:find('\n', pos, true)
+      if nl and nl > effective_end then nl = nil end
+      total_lines = total_lines + 1
+      if total_lines >= offset and total_lines <= last_line then
+        local line_end = nl and (nl - 1) or effective_end
+        if line_end >= pos and content:byte(line_end) == 13 then line_end = line_end - 1 end
+        formatted[#formatted + 1] = ('%d: %s'):format(total_lines, content:sub(pos, line_end))
+      end
+      if not nl then break end
+      pos = nl + 1
+    end
+
     if offset > total_lines then
       return {
         status = 'error',
         output = ('offset %d exceeds file length (%d lines)'):format(offset, total_lines),
       }
-    end
-
-    local limit = args.limit and math.max(1, math.floor(tonumber(args.limit) or 0)) or MAX_LINES
-    local last_line = math.min(total_lines, offset + math.min(limit, MAX_LINES) - 1)
-
-    local formatted = {} --- @type string[]
-    for i = offset, last_line do
-      formatted[#formatted + 1] = ('%d: %s'):format(i, lines[i])
     end
 
     local truncated = tools.truncate(table.concat(formatted, '\n'), {

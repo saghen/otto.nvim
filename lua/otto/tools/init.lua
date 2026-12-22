@@ -76,6 +76,15 @@ function M.list(names)
   return out
 end
 
+local function count_newlines(text)
+  local count, pos = 0, 1
+  while true do
+    local nl = text:find('\n', pos, true)
+    if not nl then return count end
+    count, pos = count + 1, nl + 1
+  end
+end
+
 --- Truncate `text` by line count, byte cap, and per-line character cap from `'head'` or `'tail'`.
 --- @param text string
 --- @param opts? otto.tools.TruncateOpts
@@ -85,16 +94,29 @@ function M.truncate(text, opts)
   local total_bytes = #text
   if total_bytes == 0 then return { text = '', truncated = false, total_lines = 0, total_bytes = 0 } end
 
-  local lines = vim.split(text, '\n', { plain = true })
-  local total_lines = #lines
   local max_lines, max_bytes, max_chars_per_line = opts.max_lines, opts.max_bytes, opts.max_chars_per_line
   local is_tail = opts.mode == 'tail'
-  local first, last, step = 1, total_lines, 1
-  if is_tail then
-    first, last, step = total_lines, 1, -1
+
+  if not max_lines and not max_chars_per_line and (not max_bytes or total_bytes <= max_bytes) then
+    return { text = text, truncated = false, total_lines = count_newlines(text) + 1, total_bytes = total_bytes }
   end
 
-  local kept_lines, kept_bytes, truncated = 0, 0, false
+  local work, total_lines, truncated = text, nil, false
+  if not max_chars_per_line and max_bytes and total_bytes > max_bytes then
+    total_lines = count_newlines(text) + 1
+    work = is_tail and text:sub(-max_bytes - 1) or text:sub(1, max_bytes + 1)
+    truncated = true
+  end
+
+  local lines = vim.split(work, '\n', { plain = true })
+  local line_count = #lines
+  total_lines = total_lines or line_count
+  local first, last, step = 1, line_count, 1
+  if is_tail then
+    first, last, step = line_count, 1, -1
+  end
+
+  local kept_lines, kept_bytes = 0, 0
   for i = first, last, step do
     if max_lines and kept_lines >= max_lines then
       truncated = true
@@ -119,7 +141,7 @@ function M.truncate(text, opts)
     kept_bytes = kept_bytes + line_bytes
   end
 
-  local out = is_tail and table.concat(lines, '\n', total_lines - kept_lines + 1, total_lines)
+  local out = is_tail and table.concat(lines, '\n', line_count - kept_lines + 1, line_count)
     or table.concat(lines, '\n', 1, kept_lines)
 
   local overflow_file --- @type string?

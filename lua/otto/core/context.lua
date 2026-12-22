@@ -62,15 +62,23 @@ function M.build(events)
   local out = {} --- @type otto.store.Event[]
   if #events == 0 then return out end
 
-  -- Build full `tool_call.id -> name` lookup (covers late results whose calls preceded compaction).
-  local tool_names_by_id = {} --- @type table<string, string>
   local last_compaction_idx --- @type integer?
-  for i, ev in ipairs(events) do
-    if ev.type == 'tool_call' then
-      tool_names_by_id[ev.id] = ev.name
-    elseif ev.type == 'compaction' then
+  for i = #events, 1, -1 do
+    if events[i].type == 'compaction' then
       last_compaction_idx = i
+      break
     end
+  end
+
+  local tool_names_by_id --- @type table<string, string>?
+  local function lookup_tool_name(id)
+    if not tool_names_by_id then
+      tool_names_by_id = {}
+      for _, ev in ipairs(events) do
+        if ev.type == 'tool_call' then tool_names_by_id[ev.id] = ev.name end
+      end
+    end
+    return tool_names_by_id[id]
   end
 
   local last_compaction = last_compaction_idx and events[last_compaction_idx] or nil
@@ -152,7 +160,7 @@ function M.build(events)
       else
         -- a late result logged mid-step waits for the step to end
         local target = (in_assistant_step or next(is_pending_call) ~= nil) and deferred_late_results or out
-        target[#target + 1] = format_late_tool_result(ev, tool_names_by_id[ev.id])
+        target[#target + 1] = format_late_tool_result(ev, lookup_tool_name(ev.id))
       end
     end
   end

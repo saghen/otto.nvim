@@ -68,7 +68,12 @@ function Bus:notify(ev)
     self._scheduled = true
     vim.schedule(function()
       while #self._pending > 0 and not self._closed do
-        self:_deliver(table.remove(self._pending, 1))
+        local batch = self._pending
+        self._pending = {}
+        for i = 1, #batch do
+          if self._closed then break end
+          self:_deliver(batch[i])
+        end
       end
       self._scheduled = false
     end)

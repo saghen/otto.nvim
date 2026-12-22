@@ -1,4 +1,4 @@
---- Lazily-initialized, coalesced async JSONL writer with atomic `meta.json` and `VimLeavePre` drain.
+--- Lazily-initialized, coalesced async JSONL writer with `meta.json` updates and `VimLeavePre` drain.
 
 local async = vim.async
 local format = require('otto.store.format')
@@ -11,80 +11,62 @@ local util = require('otto.util')
 
 local M = {}
 
-local active_writers = {} --- @type table<otto.store.Writer, true>
+local in_flight = 0
+
+--- @async
+local function write_file(path, mode, data)
+  local _, fd = async.await(4, vim.uv.fs_open, path, mode, 420) -- 0644
+  if not fd then return end
+  async.await(4, vim.uv.fs_write, fd, data, mode == 'a' and -1 or 0)
+  async.await(2, vim.uv.fs_close, fd)
+end
 
 --- @param opts { id: string, file_path: string, meta_path?: string, parent?: { id: string, tool_call_id: string }, root_id?: string, loaded?: otto.store.Loaded }
 --- @return otto.store.Writer
 function M.new(opts)
   local file_path, meta_path, loaded = opts.file_path, opts.meta_path, opts.loaded
   local header = loaded and loaded.header or format.new_header(opts.id, opts.parent, opts.root_id)
-  local meta = loaded and vim.deepcopy(loaded.meta) or nil
+  local meta = (meta_path and loaded) and vim.deepcopy(loaded.meta) or nil
 
   local buffered_states = not loaded and {} or nil
   local recovered_turn_end = loaded and loaded._recovered_turn_end or nil
-  local pending = {}
-  local fd, flush_task, write_in_flight, meta_dirty, closed = nil, nil, false, false, false
+  local pending, lock = {}, async.semaphore(1)
+  local scheduled, dir_ready, meta_dirty, closed = false, loaded ~= nil, false, false
   local writer = {} --- @type otto.store.Writer
 
-  local function ensure_fd()
-    if not fd then
+  local function take_chunk()
+    if #pending == 0 then return nil end
+    if not dir_ready then
       util.mkdirp(vim.fs.dirname(file_path))
-      fd = assert(vim.uv.fs_open(file_path, 'a', 420)) -- 0644
+      dir_ready = true
     end
-    return fd
-  end
-
-  local function flush_meta()
-    if meta_dirty and meta_path and meta then
-      meta_dirty = false
-      pcall(util.write_atomic, meta_path, vim.json.encode(meta))
-    end
-  end
-
-  local function drain_and_close_sync()
-    if not buffered_states then
-      if #pending > 0 then
-        vim.uv.fs_write(ensure_fd(), table.concat(pending), -1)
-        pending = {}
-      end
-      flush_meta()
-    end
-    if fd then
-      pcall(vim.uv.fs_close, fd)
-      fd = nil
-    end
-    active_writers[writer] = nil
+    local chunk = table.concat(pending)
+    pending = {}
+    return chunk
   end
 
   local function schedule_flush()
-    if flush_task then return end
-    local task
-    task = async
+    if scheduled then return end
+    scheduled = true
+    in_flight = in_flight + 1
+    async
       .run('otto.store.write', function()
-        async.await(vim.schedule)
-        while not closed do
-          if #pending > 0 then
-            local write_fd, chunk = ensure_fd(), table.concat(pending)
-            pending = {}
-            write_in_flight = true
-            util.uv(4, vim.uv.fs_write, write_fd, chunk, -1)
-            write_in_flight = false
-          elseif meta_dirty then
-            flush_meta()
-          else
-            break
-          end
-        end
-        if flush_task == task then flush_task = nil end
-        if closed then drain_and_close_sync() end
+        util.finally(function()
+          async.await(vim.schedule)
+          lock:with(function()
+            scheduled = false
+            while #pending > 0 or meta_dirty do
+              local chunk = take_chunk()
+              if chunk then write_file(file_path, 'a', chunk) end
+              if meta_dirty then
+                meta_dirty = false
+                write_file(meta_path, 'w', vim.json.encode(meta))
+              end
+            end
+          end)
+        end, function() in_flight = in_flight - 1 end)
       end)
       :detach()
-    if not task:completed() then
-      flush_task = task
-      task:on_complete(function()
-        if flush_task == task then flush_task = nil end
-      end)
-    end
   end
 
   function writer:write(ev)
@@ -96,49 +78,56 @@ function M.new(opts)
       end
       local first_at = (buffered_states[1] and buffered_states[1].at) or ev.at
       if type(first_at) == 'number' and first_at < header.at then header.at = first_at end
-      meta = format.new_meta(header)
+      if meta_path then
+        meta = format.new_meta(header)
+        meta_dirty = true
+      end
       pending[#pending + 1] = vim.json.encode(header) .. '\n'
       for _, state_ev in ipairs(buffered_states) do
-        format.fold_meta(meta, state_ev)
+        if meta then format.fold_meta(meta, state_ev) end
         pending[#pending + 1] = vim.json.encode(state_ev) .. '\n'
       end
       buffered_states = nil
-      if meta_path then meta_dirty = true end
     elseif recovered_turn_end then
       pending[#pending + 1] = vim.json.encode(recovered_turn_end) .. '\n'
       recovered_turn_end = nil
-      if meta_path then meta_dirty = true end
+      if meta then meta_dirty = true end
     end
 
-    if format.fold_meta(meta, ev) and meta_path then meta_dirty = true end
+    if meta and format.fold_meta(meta, ev) and (ev.type == 'turn_end' or ev.type == 'state') then
+      meta_dirty = true
+    end
     pending[#pending + 1] = vim.json.encode(ev) .. '\n'
     schedule_flush()
   end
 
   function writer:flush()
-    while flush_task and not flush_task:completed() do
-      async.pawait(flush_task)
+    while scheduled do
+      async.await(vim.schedule)
     end
+    lock:with(function() end)
     util.exit_fast_event()
   end
 
   function writer:close()
     if closed then return end
     closed = true
-    if not write_in_flight then drain_and_close_sync() end
+    local chunk = take_chunk()
+    if not chunk then return end
+    local fd = vim.uv.fs_open(file_path, 'a', 420)
+    if fd then
+      vim.uv.fs_write(fd, chunk, -1)
+      vim.uv.fs_close(fd)
+    end
   end
 
-  active_writers[writer] = true
   return writer
 end
 
 vim.api.nvim_create_autocmd('VimLeavePre', {
   group = vim.api.nvim_create_augroup('OttoStoreFlush', { clear = true }),
   callback = function()
-    for _, w in ipairs(vim.tbl_keys(active_writers)) do
-      w:close()
-    end
-    vim.wait(1000, function() return next(active_writers) == nil end, 5)
+    vim.wait(1000, function() return in_flight == 0 end, 5)
   end,
 })
 
