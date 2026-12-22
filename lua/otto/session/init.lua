@@ -29,13 +29,21 @@ local util = require('otto.util')
 --- @field root_id? string
 --- @field persist? boolean
 
+--- @class otto.session.Retry
+--- @field attempt integer
+--- @field max integer
+--- @field delay_ms integer
+--- @field kind? string
+
 --- @class otto.Session
 --- @field id string
 --- @field parent? { id: string, tool_call_id: string }
 --- @field root_id? string
 --- @field events otto.store.Event[]
 --- @field status otto.session.Status
+--- @field status_since? integer
 --- @field turn_started_at? integer
+--- @field retry? otto.session.Retry
 --- @field queue otto.session.Queue
 --- @field children table<string, otto.Session>
 --- @field task? vim.async.Task<any>
@@ -90,6 +98,17 @@ function Session:cost() return self:_derived_state().cost end
 function Session:context_tokens() return self:_derived_state().context_tokens end
 function Session:running_calls() return self:_derived_state().running_calls end
 
+--- Active detached background `tool_call` events in call order.
+--- @return otto.store.Event[]
+function Session:background_calls()
+  if next(self.background_tasks) == nil then return {} end
+  local out = {} --- @type otto.store.Event[]
+  for _, call in ipairs(self:_derived_state().background_calls) do
+    if self.background_tasks[call.id] ~= nil then out[#out + 1] = call end
+  end
+  return out
+end
+
 --- Emit a persisted `otto.store.Event` or ephemeral `otto.session.Event`.
 --- @param ev otto.session.Event
 function Session:emit(ev)
@@ -99,18 +118,49 @@ function Session:emit(ev)
     if ev.type == 'status' then
       if ev.status == self.status then return end
       local prev = self.status
+      local now = vim.uv.now()
       self.status = ev.status
+      if ev.status == 'idle' then
+        self.status_since = nil
+        self.turn_started_at = nil
+        self.retry = nil
+      elseif ev.status == 'waiting' then
+        self.status_since = now
+        self.turn_started_at = nil
+      elseif ev.status == 'compacting' then
+        self.status_since = now
+      else
+        self.status_since = now
+        if self.turn_started_at == nil then self.turn_started_at = now end
+      end
       events.fire_autocmd(self, 'OttoStatus', { status = ev.status, prev_status = prev })
+    elseif ev.type == 'retry' then
+      self.retry = {
+        attempt = ev.attempt,
+        max = ev.max,
+        delay_ms = ev.delay_ms,
+        kind = type(ev.err) == 'table' and ev.err.kind or nil,
+      }
+    elseif ev.type == 'delta' and ev.kind ~= 'tool_result' then
+      self.retry = nil
     end
     return self._bus:notify(ev)
   end
 
   if ev.at == nil then ev.at = util.epoch_ms() end
-  self.events[#self.events + 1] = ev --[[@as otto.store.Event]]
+  if ev.type == 'turn_end' then
+    self.turn_started_at = nil
+    self.retry = nil
+  elseif ev.type == 'tool_call' or ev.type == 'error' or ev.type == 'assistant' then
+    self.retry = nil
+  end
+
+  local idx = #self.events + 1
+  self.events[idx] = ev --[[@as otto.store.Event]]
   if self._writer then
     self._writer:write(ev --[[@as otto.store.Event]])
   end
-  self._bus:notify(ev)
+  self._bus:notify(ev, idx)
 
   local pattern = events.EVENT_AUTOCMDS[ev.type]
   if pattern then events.fire_autocmd(self, pattern, { event = ev }) end
@@ -203,7 +253,7 @@ function Session:wait()
   util.exit_fast_event()
 end
 
---- @param on_event fun(ev: otto.session.Event)
+--- @param on_event fun(ev: otto.session.Event, event_idx?: integer)
 --- @return fun() unsubscribe
 function Session:subscribe(on_event) return self._bus:subscribe(on_event) end
 
@@ -248,6 +298,9 @@ local function make_session(id, fields)
     root_id = fields.root_id,
     events = fields.events or {},
     status = 'idle',
+    status_since = nil,
+    turn_started_at = nil,
+    retry = nil,
     children = {},
     task = nil,
     background_tasks = {},

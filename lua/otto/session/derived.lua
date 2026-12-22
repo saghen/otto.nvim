@@ -12,6 +12,9 @@
 --- @field context_tokens? integer
 --- @field open_call_ids table<string, boolean>
 --- @field running_calls otto.store.Event[]
+--- @field background_call_ids table<string, boolean>
+--- @field background_calls otto.store.Event[]
+--- @field calls_by_id table<string, otto.store.Event>
 
 local M = {}
 
@@ -27,6 +30,9 @@ local function reset(state)
   state.context_tokens = nil
   state.open_call_ids = {}
   state.running_calls = {}
+  state.background_call_ids = {}
+  state.background_calls = {}
+  state.calls_by_id = {}
   return state
 end
 
@@ -48,6 +54,7 @@ function M.sync(state, events)
   end
 
   local new_calls, calls_changed = {}, false
+  local new_bg, bg_changed = {}, false
   for i = start_idx, event_count do
     local ev = events[i]
     local ev_type = ev.type
@@ -64,11 +71,25 @@ function M.sync(state, events)
       state.context_tokens = ev.after
     elseif ev_type == 'tool_call' and not state.open_call_ids[ev.id] then
       state.open_call_ids[ev.id] = true
+      state.calls_by_id[ev.id] = ev
       new_calls[#new_calls + 1] = ev
       calls_changed = true
-    elseif ev_type == 'tool_result' and state.open_call_ids[ev.id] then
-      state.open_call_ids[ev.id] = nil
-      calls_changed = true
+    elseif ev_type == 'tool_result' then
+      if state.open_call_ids[ev.id] then
+        state.open_call_ids[ev.id] = nil
+        calls_changed = true
+        if ev.status == 'background' and state.calls_by_id[ev.id] and not state.background_call_ids[ev.id] then
+          state.background_call_ids[ev.id] = true
+          new_bg[#new_bg + 1] = state.calls_by_id[ev.id]
+          bg_changed = true
+        else
+          state.calls_by_id[ev.id] = nil
+        end
+      elseif state.background_call_ids[ev.id] and ev.status ~= 'background' then
+        state.background_call_ids[ev.id] = nil
+        state.calls_by_id[ev.id] = nil
+        bg_changed = true
+      end
     end
   end
 
@@ -81,6 +102,17 @@ function M.sync(state, events)
       if state.open_call_ids[ev.id] then running[#running + 1] = ev end
     end
     state.running_calls = running
+  end
+
+  if bg_changed then
+    local bg = {} --- @type otto.store.Event[]
+    for _, ev in ipairs(state.background_calls) do
+      if state.background_call_ids[ev.id] then bg[#bg + 1] = ev end
+    end
+    for _, ev in ipairs(new_bg) do
+      if state.background_call_ids[ev.id] then bg[#bg + 1] = ev end
+    end
+    state.background_calls = bg
   end
 
   state.event_count = event_count

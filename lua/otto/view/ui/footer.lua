@@ -29,12 +29,9 @@ local STATUS_LABELS = {
 --- @field view otto.View
 --- @field bufnr integer
 --- @field session otto.Session
---- @field layout otto.Layout
 --- @field call_started_at table<string, integer>
---- @field status_since? integer
---- @field turn_since? integer
---- @field retry? { attempt: integer, max: integer, delay_ms: integer, kind?: string }
 --- @field live_output table<string, string>
+--- @field private _had_retry boolean
 --- @field private _timer? uv.uv_timer_t
 --- @field private _output_timer? uv.uv_timer_t
 local Footer = {}
@@ -144,15 +141,8 @@ function M.register_builtins()
   M.register('background_calls', {
     priority = 25,
     render = function(view)
-      local tasks = view.session.background_tasks
-      if tasks == nil or next(tasks) == nil then return {} end
-      local calls = {}
-      for id in pairs(tasks) do
-        local call = view.layout.calls[id]
-        if call ~= nil then table.insert(calls, call) end
-      end
+      local calls = view.session:background_calls()
       if #calls == 0 then return {} end
-      table.sort(calls, function(a, b) return (a.seq or 0) < (b.seq or 0) end)
 
       local epoch_now = util.epoch_ms()
       local lines = {} --- @type otto.Chunks[]
@@ -188,28 +178,22 @@ end
 --- @return otto.Footer
 function M.new(view)
   M.register_builtins()
-  local status = view.session.status
-  local now = vim.uv.now()
-  local is_turn_status = status == 'thinking' or status == 'running'
   return setmetatable({
     view = view,
     bufnr = view.bufnr,
     session = view.session,
-    layout = view.layout,
     call_started_at = {},
-    status_since = status ~= 'idle' and now or nil,
-    turn_since = is_turn_status and (view.session.turn_started_at or now) or nil,
-    retry = nil,
     live_output = {},
+    _had_retry = view.session.retry ~= nil,
   }, Footer)
 end
 
 --- @return boolean
 function Footer:_is_active()
   return self.session.status ~= 'idle'
-    or self.retry ~= nil
+    or self.session.retry ~= nil
     or #self.session:running_calls() > 0
-    or (self.session.background_tasks ~= nil and next(self.session.background_tasks) ~= nil)
+    or #self.session:background_calls() > 0
 end
 
 --- @param timer? uv.uv_timer_t
@@ -223,8 +207,8 @@ end
 --- @param now integer
 --- @return otto.Chunks?
 function Footer:_status_chunks(now)
-  if self.retry ~= nil then
-    local r = self.retry
+  local r = self.session.retry
+  if r ~= nil then
     local delay = util.format_duration_ms(r.delay_ms or 0)
     local detail = (' (%d/%d) in %s%s'):format(r.attempt, r.max, delay, r.kind and (' · ' .. r.kind) or '')
     return { { 'retrying', 'OttoStatus' }, { detail, 'OttoStatusTime' } }
@@ -233,7 +217,7 @@ function Footer:_status_chunks(now)
   local label = STATUS_LABELS[status]
   if label == nil then return nil end
   local is_turn_status = status == 'thinking' or status == 'running'
-  local since = is_turn_status and (self.session.turn_started_at or self.turn_since) or self.status_since or now
+  local since = is_turn_status and self.session.turn_started_at or self.session.status_since or now
   local elapsed = util.format_duration_ms(now - since)
   return { { label, 'OttoStatus' }, { ' ' .. elapsed, 'OttoStatusTime' } }
 end
@@ -278,60 +262,24 @@ end
 --- @param ev table
 function Footer:on_event(ev)
   if ev.type == 'status' then
-    local now = vim.uv.now()
-    if ev.status == 'idle' then
-      self.status_since = nil
-      self.turn_since = nil
-      self.retry = nil
-      self.live_output = {}
-    elseif ev.status == 'waiting' then
-      self.status_since = now
-      self.turn_since = nil
-    elseif ev.status == 'compacting' then
-      self.status_since = now
-    else
-      self.status_since = now
-      if self.turn_since == nil then self.turn_since = self.session.turn_started_at or now end
-    end
+    if ev.status == 'idle' then self.live_output = {} end
     self:update()
-  elseif ev.type == 'retry' then
-    self.retry = {
-      attempt = ev.attempt,
-      max = ev.max,
-      delay_ms = ev.delay_ms,
-      kind = type(ev.err) == 'table' and ev.err.kind or nil,
-    }
+  elseif ev.type == 'retry' or ev.type == 'tool_call' then
     self:update()
   elseif ev.type == 'delta' and ev.kind == 'tool_result' then
     local buf = (self.live_output[ev.id] or '') .. ev.text
     if #buf > LIVE_OUTPUT_MAX_CHARS then buf = buf:sub(-LIVE_OUTPUT_MAX_CHARS) end
     self.live_output[ev.id] = buf
     self:_schedule_draw()
-  elseif ev.type == 'delta' then
-    if self.retry ~= nil then
-      self.retry = nil
-      self:update()
-    end
-  elseif ev.type == 'tool_call' then
-    self.retry = nil
-    self:update()
   elseif ev.type == 'tool_result' then
     self.live_output[ev.id] = nil
     self:update()
   elseif ev.type == 'queue' then
     self:draw()
-  elseif ev.type == 'turn_end' then
-    self.turn_since = nil
-    if self.retry ~= nil then
-      self.retry = nil
-      self:update()
-    end
-  elseif ev.type == 'error' or ev.type == 'assistant' then
-    if self.retry ~= nil then
-      self.retry = nil
-      self:update()
-    end
+  elseif self._had_retry and self.session.retry == nil then
+    self:update()
   end
+  self._had_retry = self.session.retry ~= nil
 end
 
 --- Redraw all registered footer sections above the separator.

@@ -164,15 +164,8 @@ local function attach(bufnr, sess)
     view:on_event(ev, i, true)
   end
 
-  view.unsubscribe = sess:subscribe(function(ev)
-    if vim.in_fast_event() then
-      local idx = #sess.events
-      vim.schedule(function()
-        if buffers.get(bufnr) == view then view:on_event(ev, idx, false) end
-      end)
-    else
-      view:on_event(ev, #sess.events, false)
-    end
+  view.unsubscribe = sess:subscribe(function(ev, event_idx)
+    if buffers.get(bufnr) == view then view:on_event(ev, event_idx, false) end
   end)
 
   view:refresh()

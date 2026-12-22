@@ -3,8 +3,8 @@
 local util = require('otto.util')
 
 --- @class otto.session.Bus
---- @field private _listeners fun(ev: otto.session.Event)[]
---- @field private _pending otto.session.Event[]
+--- @field private _listeners fun(ev: otto.session.Event, event_idx?: integer)[]
+--- @field private _pending { ev: otto.session.Event, idx?: integer }[]
 --- @field private _scheduled boolean
 --- @field private _closed boolean
 local Bus = {}
@@ -50,20 +50,21 @@ function M.new_bus()
   }, Bus)
 end
 
-function Bus:_deliver(ev)
+function Bus:_deliver(ev, event_idx)
   if self._closed or #self._listeners == 0 then return end
   for _, fn in ipairs(vim.list_slice(self._listeners)) do
-    pcall(fn, ev)
+    pcall(fn, ev, event_idx)
   end
 end
 
---- Deliver `ev` to listeners, deferring off libuv fast-event callbacks while preserving strict FIFO order.
+--- Deliver `ev` (with optional 1-based `event_idx`) to listeners, deferring off libuv fast-event callbacks in FIFO order.
 --- @param ev otto.session.Event
-function Bus:notify(ev)
+--- @param event_idx? integer
+function Bus:notify(ev, event_idx)
   if self._closed or #self._listeners == 0 then return end
-  if not vim.in_fast_event() and #self._pending == 0 then return self:_deliver(ev) end
+  if not vim.in_fast_event() and #self._pending == 0 then return self:_deliver(ev, event_idx) end
 
-  self._pending[#self._pending + 1] = ev
+  self._pending[#self._pending + 1] = { ev = ev, idx = event_idx }
   if not self._scheduled then
     self._scheduled = true
     vim.schedule(function()
@@ -72,7 +73,7 @@ function Bus:notify(ev)
         self._pending = {}
         for i = 1, #batch do
           if self._closed then break end
-          self:_deliver(batch[i])
+          self:_deliver(batch[i].ev, batch[i].idx)
         end
       end
       self._scheduled = false
@@ -80,7 +81,7 @@ function Bus:notify(ev)
   end
 end
 
---- @param on_event fun(ev: otto.session.Event)
+--- @param on_event fun(ev: otto.session.Event, event_idx?: integer)
 --- @return fun() unsubscribe
 function Bus:subscribe(on_event)
   if self._closed then

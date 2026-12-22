@@ -1153,7 +1153,7 @@ h.scope('view lifecycle, footer/winbar registries, live bash output, abort resto
       return (raw:gsub('^─ ', ''):gsub(' $', ''))
     end
     h.ok('status line rendered without spinner', status_text():find('^running ') ~= nil)
-    view.footer.turn_since = vim.uv.now() - 11500
+    sess.turn_started_at = vim.uv.now() - 11500
     sess:emit({ type = 'status', status = 'thinking' })
     h.check('thinking preserves turn elapsed duration', status_text(), 'thinking 12s')
     sess:emit({ type = 'status', status = 'running' })
@@ -1163,15 +1163,21 @@ h.scope('view lifecycle, footer/winbar registries, live bash output, abort resto
     h.check('session.turn_started_at drives elapsed duration', status_text(), 'running 25s')
     sess:emit({ type = 'status', status = 'compacting' })
     h.check('compacting shows compaction duration instead of turn duration', status_text(), 'compacting 1s')
-    view.footer.status_since = vim.uv.now() - 2500
+    sess.status_since = vim.uv.now() - 2500
     view.footer:draw()
     h.check('compacting counts its own duration', status_text(), 'compacting 3s')
     sess:emit({ type = 'status', status = 'thinking' })
     h.check('returning to thinking resumes turn elapsed duration', status_text(), 'thinking 25s')
-    sess.turn_started_at = nil
     sess:emit({ type = 'turn_end', status = 'done', duration_ms = 25000 })
     sess:emit({ type = 'status', status = 'running' })
     h.check('new turn after turn_end resets elapsed duration', status_text(), 'running 1s')
+    sess:emit({ type = 'retry', attempt = 1, max = 3, delay_ms = 2000, err = { kind = 'rate_limit' } })
+    h.ok(
+      'retry state stored on session and rendered',
+      sess.retry ~= nil and status_text():find('^retrying %(1/3%)') ~= nil
+    )
+    sess:emit({ type = 'delta', kind = 'assistant', text = 'hi' })
+    h.check('non-tool delta clears session.retry', sess.retry, nil)
     sess:emit({ type = 'status', status = 'idle' })
     h.check('separator status cleared when idle', #vim.api.nvim_buf_get_extmarks(bufnr, status_ns, 0, -1, {}), 0)
     h.check('blank line above separator cleared when idle', #vim.api.nvim_buf_get_extmarks(bufnr, footer_ns, 0, -1, {}), 0)
@@ -1181,6 +1187,7 @@ h.scope('view lifecycle, footer/winbar registries, live bash output, abort resto
     sess:emit({ type = 'tool_call', id = 'bg1', name = 'bash', args = { command = 'sleep 99' }, at = bg_at })
     sess:emit({ type = 'tool_result', id = 'bg1', status = 'background', output = 'Started background command' })
     sess.background_tasks['bg1'] = true --[[@as any]]
+    h.check('session:background_calls returns active background call', #sess:background_calls(), 1)
     sess:emit({ type = 'status', status = 'waiting' })
     view.footer:draw()
     h.ok('waiting status present in separator', status_text():find('^waiting ') ~= nil)
@@ -1189,8 +1196,9 @@ h.scope('view lifecycle, footer/winbar registries, live bash output, abort resto
       return table.concat(vim.tbl_map(function(c) return c[1] end, vl), '')
     end, bg_marks[1][4].virt_lines or {})
     h.check('background call rendered above separator', bg_lines[2], '$ sleep 99  background  1m 35s')
-    -- Final tool_result clears layout.calls[id] immediately even before background_tasks[id] is cleared
+    -- Final tool_result clears session:background_calls() immediately even before background_tasks[id] is cleared
     sess:emit({ type = 'tool_result', id = 'bg1', status = 'ok', output = 'done' })
+    h.check('session:background_calls cleared on final tool_result', #sess:background_calls(), 0)
     local after_bg_marks = vim.api.nvim_buf_get_extmarks(bufnr, footer_ns, 0, -1, { details = true })
     local after_bg_joined = table.concat(
       vim.tbl_map(function(vl)
