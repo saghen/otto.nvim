@@ -3,6 +3,7 @@ local async = vim.async
 local M = {}
 
 local JSON_DECODE_OPTS = { luanil = { object = true } }
+local EMPTY_DICT_MT = getmetatable(vim.empty_dict())
 local ERROR_MT = { __tostring = function(self) return self.message end }
 
 --- Build a structured error table (`{ kind, message, ... }`) with `__tostring`.
@@ -31,6 +32,43 @@ end
 function M.json_decode(str)
   local ok, decoded = pcall(vim.json.decode, str, JSON_DECODE_OPTS)
   return (ok and type(decoded) == 'table') and decoded or nil
+end
+
+local function encode_canonical_into(val, out)
+  if val == vim.NIL or val == nil then
+    out[#out + 1] = 'null'
+  elseif type(val) ~= 'table' then
+    out[#out + 1] = vim.json.encode(val)
+  elseif getmetatable(val) == EMPTY_DICT_MT then
+    out[#out + 1] = '{}'
+  elseif vim.islist(val) then
+    out[#out + 1] = '['
+    for i = 1, #val do
+      if i > 1 then out[#out + 1] = ',' end
+      encode_canonical_into(val[i], out)
+    end
+    out[#out + 1] = ']'
+  else
+    local keys = vim.tbl_keys(val)
+    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    out[#out + 1] = '{'
+    for i, k in ipairs(keys) do
+      if i > 1 then out[#out + 1] = ',' end
+      out[#out + 1] = vim.json.encode(tostring(k))
+      out[#out + 1] = ':'
+      encode_canonical_into(val[k], out)
+    end
+    out[#out + 1] = '}'
+  end
+end
+
+--- Encode `value` as deterministic JSON with sorted object keys (preserves prompt-cache prefixes across reloads).
+--- @param value any
+--- @return string
+function M.json_encode_canonical(value)
+  local out = {}
+  encode_canonical_into(value, out)
+  return table.concat(out)
 end
 
 --- Wrap `fn` so it executes at most once, releasing its reference after the first call.

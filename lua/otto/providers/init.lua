@@ -192,7 +192,7 @@ function M.stream_sse(url, headers, body, on_sse)
     method = 'POST',
     url = url,
     headers = headers,
-    body = vim.json.encode(body),
+    body = util.json_encode_canonical(body),
   }, function(sse_event, data)
     if data == '' or data == '[DONE]' then return end
     local payload = util.json_decode(data)
