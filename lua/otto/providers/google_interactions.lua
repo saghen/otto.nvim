@@ -9,6 +9,7 @@ local UPGRADE_URL = 'https://ai.dev/ultra'
 local GUIDE_URL = 'https://ai.dev/connect'
 local SIGN_IN_AGAIN = 'Run /login to sign in again.'
 local MIN_RESET_SECONDS = 300
+local MAX_CHAIN_ENTRIES = 64
 
 local function encode_input(events)
   local steps, call_names, signed = {}, {}, false
@@ -67,9 +68,8 @@ end
 local function build_body(req, model)
   local body = {
     model = model.id,
-    store = false,
+    store = true,
     stream = true,
-    input = encode_input(req.events or {}),
   }
   local instruction = providers.join_system(req)
   if instruction then body.system_instruction = instruction end
@@ -95,6 +95,8 @@ local function build_body(req, model)
   if next(gen_config) ~= nil then body.generation_config = gen_config end
   return body
 end
+
+local function advance_hash(prev_hash, step) return vim.fn.sha256(prev_hash .. '\0' .. util.json_encode_canonical(step)) end
 
 local function format_reset_duration(seconds)
   local total_min = math.ceil(seconds / 60)
@@ -256,7 +258,7 @@ local function handle_sse(stream, sse_event, payload, raw, state)
       blocks[index] = { kind = 'tool_call' }
       stream:tool_start(index, step.id or ('call_' .. tostring(index)), step.name or '')
       if type(step.arguments) == 'table' and next(step.arguments) ~= nil then
-        stream:tool_delta(index, vim.json.encode(step.arguments))
+        stream:tool_delta(index, util.json_encode_canonical(step.arguments))
       end
     end
   elseif event_type == 'step.delta' and type(payload.delta) == 'table' then
@@ -284,6 +286,7 @@ local function handle_sse(stream, sse_event, payload, raw, state)
   elseif event_type == 'interaction.completed' and type(payload.interaction) == 'table' then
     local interaction = payload.interaction
     state.status = interaction.status
+    state.interaction_id = type(interaction.id) == 'string' and interaction.id ~= '' and interaction.id or nil
     if type(interaction.usage) == 'table' then
       local u = interaction.usage
       local output_tokens = (tonumber(u.total_output_tokens) or 0) + (tonumber(u.total_thought_tokens) or 0)
@@ -313,6 +316,7 @@ M.classify_http_error = classify_http_error
 
 function M.new(opts)
   local opt_headers, opt_path = opts.headers, opts.path
+  local chains, order = {}, {} --- @type table<string, string>, string[]
   local provider = {}
   for k, v in pairs(opts) do
     if k ~= 'headers' and k ~= 'path' then provider[k] = v end
@@ -329,21 +333,66 @@ function M.new(opts)
       req = vim.tbl_extend('force', {}, req)
       req.effort = nil
     end
-    local state, err_kind = { blocks = {}, status = nil }, nil
-    local res = http.stream({
-      method = 'POST',
-      url = url,
-      headers = headers,
-      body = vim.json.encode(build_body(req, model)),
-    }, function(sse_event, data)
-      if data == '' or data == '[DONE]' then return end
-      local payload = util.json_decode(data)
-      if not payload then return end
-      local stop_err = handle_sse(stream, sse_event, payload, data, state)
-      if stop_err then err_kind = stop_err end
-    end)
+
+    local body = build_body(req, model)
+    local steps = encode_input(req.events or {})
+    local cur_hash = vim.fn.sha256(util.json_encode_canonical({
+      model = body.model,
+      system_instruction = body.system_instruction,
+      tools = body.tools,
+    }))
+    local matched_id, matched_idx, matched_hash
+    for i = 1, #steps do
+      cur_hash = advance_hash(cur_hash, steps[i])
+      if i < #steps and chains[cur_hash] then
+        matched_id, matched_idx, matched_hash = chains[cur_hash], i, cur_hash
+      end
+    end
+
+    local function send(input_steps, prev_id)
+      body.input, body.previous_interaction_id = input_steps, prev_id
+      local state, err_kind = { blocks = {}, status = nil, interaction_id = nil }, nil
+      local res = http.stream({
+        method = 'POST',
+        url = url,
+        headers = headers,
+        body = util.json_encode_canonical(body),
+      }, function(sse_event, data)
+        if data == '' or data == '[DONE]' then return end
+        local payload = util.json_decode(data)
+        if not payload then return end
+        local stop_err = handle_sse(stream, sse_event, payload, data, state)
+        if stop_err then err_kind = stop_err end
+      end)
+      return res, state, err_kind
+    end
+
+    local res, state, err_kind =
+      send(matched_id and vim.list_slice(steps, matched_idx + 1, #steps) or steps, matched_id)
+    if matched_id and (res.status == 400 or res.status == 404) and not stream:has_emitted() then
+      chains[matched_hash] = nil
+      res, state, err_kind = send(steps, nil)
+    end
+
     if res.status >= 400 then error(classify_http_error(res, model), 0) end
     if state.status == nil then error(util.error('network', 'Google stream ended before interaction.completed'), 0) end
+
+    local emitted = not err_kind
+      and state.interaction_id
+      and (#steps == 0 or steps[#steps].type ~= 'model_output')
+      and stream:snapshot()
+    if emitted then
+      local final_hash = cur_hash
+      for _, step in ipairs(encode_input(emitted)) do
+        final_hash = advance_hash(final_hash, step)
+      end
+      if not chains[final_hash] then
+        order[#order + 1] = final_hash
+        if #order > MAX_CHAIN_ENTRIES then chains[table.remove(order, 1)] = nil end
+      end
+      chains[final_hash] = state.interaction_id
+    end
+
     return err_kind
   end
   return provider

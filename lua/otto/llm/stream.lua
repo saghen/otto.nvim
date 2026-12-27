@@ -176,6 +176,25 @@ local function decode_tool_args(call)
   return nil, ('malformed JSON arguments for tool %q'):format(call.name)
 end
 
+--- Return a non-mutating preview of finalized response events (or `nil` if any tool call has malformed JSON).
+--- @return otto.store.Event[]?
+function Stream:snapshot()
+  local out = vim.list_slice(self._events)
+  local pending = self._pending_event
+  if pending then
+    local text = #pending.chunks > 0 and table.concat(pending.chunks) or nil
+    if text ~= nil or pending.raw ~= nil then
+      out[#out + 1] = { type = pending.type, text = text, raw = pending.raw }
+    end
+  end
+  for _, call in ipairs(self._tool_calls) do
+    local args = decode_tool_args(call)
+    if not args then return nil end
+    out[#out + 1] = { type = 'tool_call', id = call.id, name = call.name, args = args, raw = call.raw }
+  end
+  return out
+end
+
 --- Finalize stream on normal completion (or `max_tokens` / `refusal`).
 --- @param err_kind? 'max_tokens' | 'refusal'
 --- @param model? otto.Model
