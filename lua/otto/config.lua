@@ -4,6 +4,8 @@
 --- @alias otto.Keymap string | false | table<string, string | false>
 
 --- @class otto.config.Compact
+--- @field model? string
+--- @field max_tokens? integer
 --- @field keep_tokens integer
 --- @field reserve_tokens? integer
 
@@ -74,6 +76,8 @@ local DEFAULTS = {
   effort = nil,
   providers = {},
   compact = {
+    model = nil,
+    max_tokens = nil,
     keep_tokens = 20000,
     reserve_tokens = nil,
   },

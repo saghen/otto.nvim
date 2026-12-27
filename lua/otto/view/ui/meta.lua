@@ -1,5 +1,6 @@
 --- Extensible session metadata renderer (`otto.view.ui.meta`), shown on the input separator and available for statuslines.
 
+local compact = require('otto.core.compact')
 local llm = require('otto.llm')
 
 --- @class otto.MetaSegment
@@ -76,8 +77,7 @@ function M.register_builtins()
     render = function(view)
       local tokens = view.session:context_tokens()
       if not tokens or tokens <= 0 then return nil end
-      local model = llm.cached_model((view.session:model()))
-      local window = model and model.context_window
+      local window = compact.threshold(llm.cached_model((view.session:model())))
       local hl = 'OttoWinbarLabel'
       if window and window > 0 then
         local ratio = tokens / window

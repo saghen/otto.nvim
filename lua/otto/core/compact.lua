@@ -1,5 +1,6 @@
 --- Context compaction engine: pure `compact.prepare` split + LLM summarizer execution.
 
+local config = require('otto.config')
 local context = require('otto.core.context')
 local llm = require('otto.llm')
 local util = require('otto.util')
@@ -154,6 +155,17 @@ local function build_summary_prompt(prepared, instructions)
   return table.concat(parts, '\n\n')
 end
 
+--- Compute the auto-compaction token threshold for `model` (if any).
+--- @param model? otto.Model
+--- @return integer?
+function M.threshold(model)
+  local reserve = config.compact.reserve_tokens or math.max(model and model.max_output or 0, 16384)
+  local window_limit = model and model.context_window and (model.context_window - reserve) or nil
+  local max_tokens = config.compact.max_tokens
+  if max_tokens and window_limit then return math.min(max_tokens, window_limit) end
+  return max_tokens or window_limit
+end
+
 --- Execute compaction against a live session.
 --- @async
 --- @param sess otto.Session
@@ -163,7 +175,7 @@ function M.run(sess, opts)
   local prepared = M.prepare(sess.events, opts)
   if not prepared then return end
 
-  local model_ref = opts.model or (sess:model())
+  local model_ref = opts.model or config.compact.model or (sess:model())
   if not model_ref then error('no model configured for compaction', 0) end
 
   local prev_status = sess.status

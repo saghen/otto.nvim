@@ -1,6 +1,7 @@
 --- Core async turn loop: queue draining, LLM step loop, compaction triggers, steer & abort cleanup.
 
 local async = vim.async
+local compact = require('otto.core.compact')
 local config = require('otto.config')
 local context = require('otto.core.context')
 local hooks = require('otto.core.hooks')
@@ -87,8 +88,8 @@ local function run_steps(sess)
     if ctx_tokens and model_ref then
       local model_ok, provider_or_err, model = util.pcall(llm.resolve_model, model_ref)
       if not model_ok then return emit_error(sess, provider_or_err) end
-      local reserve = config.compact.reserve_tokens or math.max(model.max_output or 0, 16384)
-      if model.context_window and ctx_tokens >= model.context_window - reserve then try_compact(sess, 'auto') end
+      local threshold = compact.threshold(model)
+      if threshold and ctx_tokens >= threshold then try_compact(sess, 'auto') end
     end
 
     local ok, res = call_llm(sess)
