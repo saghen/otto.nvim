@@ -185,9 +185,9 @@ function M.truncate(text, opts)
   }
 end
 
---- Register all built-in tools (`read`, `edit`, `write`, `bash`).
+--- Register all built-in tools (`read`, `edit`, `write`, `bash`, `task`).
 function M.register_builtins()
-  for _, name in ipairs({ 'read', 'edit', 'write', 'bash' }) do
+  for _, name in ipairs({ 'read', 'edit', 'write', 'bash', 'task' }) do
     M.register(require('otto.tools.' .. name))
   end
 end
