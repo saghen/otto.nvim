@@ -8,6 +8,11 @@ local util = require('otto.util')
 --- @field cwd string
 --- @field on_output? fun(chunk: string)
 
+--- @class otto.tools.StatusCtx
+--- @field session otto.Session
+--- @field call otto.store.Event Original `tool_call`.
+--- @field result otto.store.Event Initial `tool_result` with `status = 'background'`.
+
 --- @class otto.tools.Result
 --- @field status 'ok' | 'error' | 'background'
 --- @field output? string
@@ -35,6 +40,7 @@ local util = require('otto.util')
 --- @field parameters table
 --- @field parallel? boolean
 --- @field render? otto.ToolRenderer
+--- @field status? fun(self: otto.Tool, ctx: otto.tools.StatusCtx): string? Live, plain-text background task status.
 --- @field execute async fun(self: otto.Tool, args: table, ctx: otto.tools.Ctx): otto.tools.Result
 
 local M = {}
@@ -56,6 +62,18 @@ function M.unregister(name) registry[name] = nil end
 --- @param name string
 --- @return otto.Tool?
 function M.get(name) return registry[name] end
+
+--- Get live status, falling back to the first line of the initial background response.
+--- @param ctx otto.tools.StatusCtx
+--- @return string?
+function M.status(ctx)
+  local tool = M.get(ctx.call.name)
+  if tool and tool.status then
+    local ok, status = pcall(tool.status, tool, ctx)
+    if ok and type(status) == 'string' and status ~= '' then return status end
+  end
+  return (ctx.result.output or ''):match('^[^\r\n]+')
+end
 
 --- List registered tools sorted by `name`, optionally filtered by allowlist `names`.
 --- @param names? string[]

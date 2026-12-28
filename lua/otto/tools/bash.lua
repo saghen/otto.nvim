@@ -1,32 +1,133 @@
---- Built-in process-group `bash` tool with wait-then-background execution (`parallel = false`).
+--- Built-in process-group `bash` tool with wait-then-background execution
 
-local async = vim.async
+local async, uv = vim.async, vim.uv
 local tools = require('otto.tools')
+local util = require('otto.util')
 
 local DEFAULT_TIMEOUT_SEC = 60
+local PREVIEW_MS = 60
 local KILL_GRACE_MS = 2000
 local SHELL = vim.fn.executable('bash') == 1 and 'bash' or 'sh'
 
-local function close_handle(handle)
-  if handle and not handle:is_closing() then handle:close() end
+--- @async
+local function open_log()
+  util.exit_fast_event()
+  local path = vim.fn.tempname() .. '.log'
+  local fd, err = uv.fs_open(path, 'ax', 384) -- 0600
+  return fd, fd and path or err
 end
 
-local function terminate_process_group(pid, is_completed)
-  pcall(vim.uv.kill, -pid, 'sigterm')
-  local timer = vim.uv.new_timer()
-  if timer then
-    timer:start(KILL_GRACE_MS, 0, function()
-      if not is_completed() then pcall(vim.uv.kill, -pid, 'sigkill') end
-      close_handle(timer)
-    end)
-  end
-  return timer
+-- Only read the bounded tail, or the part appended since the last preview.
+local function read_tail(path, offset)
+  local stat, err = uv.fs_stat(path)
+  if not stat then return nil, err end
+  local start = math.max(offset or 0, stat.size - tools.DEFAULT_MAX_BYTES)
+  if start >= stat.size then return '', stat.size end
+
+  local fd, open_err = uv.fs_open(path, 'r', 0)
+  if not fd then return nil, open_err end
+  local text, read_err = uv.fs_read(fd, stat.size - start, start)
+  uv.fs_close(fd)
+  return text, text and stat.size or read_err
 end
+
+local function start_preview(path, on_output)
+  if not on_output then
+    return function() end
+  end
+  local offset = 0
+  local function update()
+    local text, size = read_tail(path, offset)
+    if not text or text == '' then return end
+    offset = size
+    on_output(text)
+  end
+
+  local timer = assert(uv.new_timer())
+  timer:start(PREVIEW_MS, PREVIEW_MS, update)
+  return function()
+    timer:close()
+    update()
+  end
+end
+
+local function terminate_group(pid, handle)
+  uv.kill(-pid, 'sigterm')
+  return vim.defer_fn(function()
+    if not handle:is_closing() then uv.kill(-pid, 'sigkill') end
+  end, KILL_GRACE_MS)
+end
+
+-- A timeout releases the waiter. Cancellation kills the process group and waits for exit.
+local function spawn(command, cwd, fd)
+  local handle, pid, exit, waiter, timer
+  handle, pid = uv.spawn(SHELL, {
+    args = { '-c', command },
+    cwd = cwd,
+    detached = true,
+    stdio = { nil, fd, fd },
+  }, function(code, signal)
+    exit = { code = code, signal = signal }
+    handle:close()
+    if timer and not timer:is_closing() then timer:close() end
+    if waiter then vim.schedule(waiter) end
+  end)
+  if not handle then return nil, ('failed to spawn %s: %s'):format(SHELL, pid) end
+
+  local proc = { pid = pid }
+
+  --- @async
+  function proc:wait(timeout_ms)
+    if exit then return exit end
+    async.await(function(done)
+      waiter = done
+      if timeout_ms then
+        timer = vim.defer_fn(function()
+          if waiter ~= done or exit then return end
+          timer, waiter = nil, nil
+          done()
+        end, timeout_ms)
+      end
+      return {
+        is_closing = function() return exit ~= nil or waiter ~= done end,
+        close = function(_, cb)
+          waiter = cb
+          if timer then timer:close() end
+          timer = terminate_group(pid, handle)
+        end,
+      }
+    end)
+    return exit
+  end
+
+  return proc
+end
+
+local function final_result(pid, path, exit)
+  local output, size = read_tail(path)
+  local ok = exit.code == 0 and exit.signal == 0 and output ~= nil
+  if not output then
+    output = 'Failed to read bash log: ' .. size
+  elseif size > tools.DEFAULT_MAX_BYTES then
+    output = output .. '\n[Output truncated. Full output saved to ' .. path .. ']'
+  elseif output == '' and not ok then
+    output = exit.signal ~= 0 and ('Process killed by signal %d'):format(exit.signal)
+      or ('Process exited with code %d'):format(exit.code)
+  end
+  return {
+    status = ok and 'ok' or 'error',
+    output = output,
+    details = { pid = pid, exit_code = exit.code, signal = exit.signal ~= 0 and exit.signal or nil, output_file = path },
+    truncate = false,
+  }
+end
+
+local function format_status(pid, path) return ('pid=%d, output_file=%s'):format(pid, path) end
 
 --- @type otto.Tool
 return {
   name = 'bash',
-  description = 'Run a shell command in the session cwd. Moves to background after timeout or when background=true.',
+  description = 'Run in the session cwd. On timeout or background=true, return the task ID, PID and live log path.',
   parallel = false,
   parameters = {
     type = 'object',
@@ -38,166 +139,50 @@ return {
     },
     required = { 'command' },
   },
+  status = function(_, ctx)
+    local details = ctx.result.details
+    if details and details.pid and details.output_file then return format_status(details.pid, details.output_file) end
+  end,
   execute = function(_, args, ctx)
     if type(args.command) ~= 'string' or args.command == '' then
       return { status = 'error', output = 'command is required' }
     end
 
-    local stdout_pipe, stderr_pipe = assert(vim.uv.new_pipe(false)), assert(vim.uv.new_pipe(false))
-    local chunks, open_pipes = {}, 2
-    local process_exited, exit_completed, in_background = false, false, false
-    local exit_code, exit_signal, kill_timer, drain_timer, on_exit, process_handle, pid
+    local fd, path = open_log()
+    if not fd then return { status = 'error', output = 'Failed to open bash log: ' .. path } end
 
-    local function complete_exit()
-      if exit_completed then return end
-      exit_completed = true
-      close_handle(drain_timer)
-      close_handle(kill_timer)
-      close_handle(stdout_pipe)
-      close_handle(stderr_pipe)
-      close_handle(process_handle)
-      drain_timer, kill_timer = nil, nil
-      vim.schedule(function()
-        local cb = on_exit
-        on_exit = nil
-        if cb then cb() end
-      end)
+    -- The child inherits the log for both streams. No parent descriptor survives spawn.
+    local proc, err = util.finally(
+      function() return spawn(args.command, ctx.cwd, fd) end,
+      function() uv.fs_close(fd) end
+    )
+    if not proc then
+      uv.fs_unlink(path)
+      return { status = 'error', output = err }
     end
 
-    process_handle, pid = vim.uv.spawn(SHELL, {
-      args = { '-c', args.command },
-      cwd = ctx.cwd,
-      detached = true,
-      stdio = { nil, stdout_pipe, stderr_pipe },
-    }, function(code, signal)
-      process_exited, exit_code, exit_signal = true, code, signal
-      close_handle(process_handle)
-      if open_pipes == 0 then
-        complete_exit()
-      else
-        drain_timer = vim.uv.new_timer()
-        if drain_timer then
-          drain_timer:start(50, 0, complete_exit)
-        else
-          complete_exit()
-        end
-      end
-    end)
-
-    if not process_handle then
-      close_handle(stdout_pipe)
-      close_handle(stderr_pipe)
-      return { status = 'error', output = ('failed to spawn %s: %s'):format(SHELL, tostring(pid)) }
+    local timeout
+    if args.background ~= true then
+      timeout = math.max(0, tonumber(args.timeout) or DEFAULT_TIMEOUT_SEC)
+      local stop_preview = start_preview(path, ctx.on_output)
+      local exit = util.finally(function() return proc:wait(math.floor(timeout * 1000)) end, stop_preview)
+      if exit then return final_result(proc.pid, path, exit) end
     end
 
-    for _, pipe in ipairs({ stdout_pipe, stderr_pipe }) do
-      pipe:read_start(function(err, data)
-        if err or not data then
-          pipe:read_stop()
-          close_handle(pipe)
-          open_pipes = open_pipes - 1
-          if process_exited and open_pipes == 0 then complete_exit() end
-          return
-        end
-        chunks[#chunks + 1] = data
-        if not in_background and ctx.on_output then ctx.on_output(data) end
-      end)
+    local info = ('id=%s, %s'):format(ctx.call_id, format_status(proc.pid, path))
+    local output = 'Started background command (' .. info .. ')'
+    if timeout then
+      output = ('Command timed out after %gs and moved to background (%s).'):format(timeout, info)
+      local partial = read_tail(path)
+      if partial and partial ~= '' then output = output .. '\nPartial output:\n' .. partial end
     end
 
-    local function await_exit(timeout_ms)
-      if exit_completed then return 'exited' end
-      return async.await(function(done)
-        if exit_completed then return done('exited') end
-        local settled = false
-        local wait_timer = timeout_ms and vim.uv.new_timer() or nil
-
-        local function settle(reason)
-          if settled then return end
-          settled = true
-          on_exit = nil
-          close_handle(wait_timer)
-          wait_timer = nil
-          done(reason)
-        end
-
-        on_exit = function() settle('exited') end
-        if wait_timer then
-          wait_timer:start(timeout_ms, 0, function()
-            vim.schedule(function() settle('timeout') end)
-          end)
-        end
-
-        return {
-          is_closing = function() return settled or exit_completed end,
-          close = function(_, cb)
-            close_handle(wait_timer)
-            wait_timer = nil
-            if exit_completed or settled then
-              if cb then cb() end
-              return
-            end
-            settled = true
-            on_exit = cb
-            kill_timer = terminate_process_group(pid, function() return exit_completed end)
-          end,
-        }
-      end)
-    end
-
-    local function truncate_output(overflow_file)
-      return tools.truncate(table.concat(chunks), {
-        max_bytes = tools.DEFAULT_MAX_BYTES,
-        mode = 'tail',
-        overflow_file = overflow_file,
-      })
-    end
-
-    local function build_final_result()
-      local truncated = truncate_output(true)
-      local succeeded = exit_code == 0 and (exit_signal == nil or exit_signal == 0)
-      local output = truncated.text
-      if not succeeded and output == '' then
-        output = (exit_signal and exit_signal ~= 0) and ('Process killed by signal %d'):format(exit_signal)
-          or ('Process exited with code %d'):format(exit_code or -1)
-      end
-      return {
-        status = succeeded and 'ok' or 'error',
-        output = output,
-        details = {
-          exit_code = exit_code,
-          signal = exit_signal ~= 0 and exit_signal or nil,
-          pid = pid,
-          overflow_file = truncated.overflow_file,
-        },
-        truncate = false,
-      }
-    end
-
-    local background_output
-    if args.background == true then
-      background_output = ('Started background command (pid %d)'):format(pid)
-    else
-      local timeout_ms = math.max(0, math.floor((tonumber(args.timeout) or DEFAULT_TIMEOUT_SEC) * 1000))
-      if await_exit(timeout_ms) == 'exited' or exit_completed then return build_final_result() end
-
-      local partial_output = truncate_output(false).text
-      background_output = ('Command timed out after %gs and moved to background (pid %d).'):format(
-        timeout_ms / 1000,
-        pid
-      )
-      if partial_output ~= '' then background_output = background_output .. '\nPartial output:\n' .. partial_output end
-    end
-
-    in_background = true
     return {
       status = 'background',
-      output = background_output,
-      details = { pid = pid },
+      output = output,
+      details = { id = ctx.call_id, pid = proc.pid, output_file = path },
       truncate = false,
-      finish = function()
-        await_exit(nil)
-        return build_final_result()
-      end,
+      finish = function() return final_result(proc.pid, path, proc:wait()) end,
     }
   end,
 }
