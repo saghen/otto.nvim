@@ -7,7 +7,7 @@ local M = {}
 
 local prompt_lock = async.semaphore(1)
 
-local function fire_request(kind, opts)
+local function emit_request(kind, opts)
   vim.api.nvim_exec_autocmds('User', {
     pattern = 'OttoRequest',
     modeline = false,
@@ -36,7 +36,7 @@ local function await_ui(invoke)
   end)
 end
 
---- Present a serialized `vim.ui.select` prompt.
+--- Equivalent to `vim.ui.select` but serialized
 --- @async
 --- @generic T
 --- @param items T[]
@@ -47,12 +47,12 @@ function M.select(items, opts)
   opts = opts or {}
   return prompt_lock:with(function()
     util.exit_fast_event()
-    fire_request('select', opts)
+    emit_request('select', opts)
     return await_ui(function(finish) vim.ui.select(items, opts, finish) end)
   end)
 end
 
---- Present a serialized `vim.ui.input` (or `inputsecret` when `opts.secret = true`) prompt.
+--- Equivalent to `vim.ui.input` but serialized
 --- @async
 --- @param opts? { prompt?: string, default?: string, completion?: string, secret?: boolean }
 --- @return string?
@@ -60,7 +60,7 @@ function M.input(opts)
   opts = opts or {}
   return prompt_lock:with(function()
     util.exit_fast_event()
-    fire_request('input', opts)
+    emit_request('input', opts)
     if opts.secret then
       local ok, value = pcall(vim.fn.inputsecret, opts.prompt or '')
       if not ok or value == '' then return nil end
@@ -70,7 +70,7 @@ function M.input(opts)
   end)
 end
 
---- Present a serialized yes/no confirmation prompt.
+--- Equivalent to `vim.ui.confirm` but serialized
 --- @async
 --- @param prompt string
 --- @param opts? { default?: boolean }
@@ -81,7 +81,7 @@ function M.confirm(prompt, opts)
   local select_opts = { prompt = prompt }
   return prompt_lock:with(function()
     util.exit_fast_event()
-    fire_request('confirm', select_opts)
+    emit_request('confirm', select_opts)
     local choice = await_ui(function(finish) vim.ui.select(choices, select_opts, finish) end)
     return choice == 'Yes'
   end)
