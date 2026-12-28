@@ -193,7 +193,7 @@ function Footer:_is_active()
   return self.session.status ~= 'idle'
     or self.session.retry ~= nil
     or #self.session:running_calls() > 0
-    or #self.session:background_calls() > 0
+    or next(self.session.background_tasks) ~= nil
 end
 
 --- @param timer? uv.uv_timer_t

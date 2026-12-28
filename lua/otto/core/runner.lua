@@ -13,7 +13,7 @@ local lpeg = vim.lpeg
 local codepoint = lpeg.utfR(0, 0xD7FF) + lpeg.utfR(0xE000, 0x10FFFF)
 local scrub_utf8 = lpeg.Cs((lpeg.R('\0\127') ^ 1 + codepoint ^ 1 + lpeg.P(1) / '\239\191\189') ^ 0)
 
---- Shared tool result pipeline: validate -> `on_tool_result` -> central truncation -> `sess:emit(tool_result)`.
+--- Build the event after validation, `on_tool_result` hooks and central truncation.
 --- @async
 local function finalize_tool_result(sess, call, args, res)
   if type(res) ~= 'table' or type(res.status) ~= 'string' then
@@ -40,52 +40,42 @@ local function finalize_tool_result(sess, call, args, res)
     end
   end
 
-  sess:emit({
+  return {
     type = 'tool_result',
     id = call.id,
     status = res.status,
     -- the log is replayed in every request, so invalid UTF-8 must not enter it
     output = res.output and scrub_utf8:match(res.output),
     details = res.details,
-  })
+  }
 end
 
---- Detach a background tool's `finish()` coroutine onto `sess.background_tasks[call.id]`.
-local function spawn_background_task(sess, call, args, finish)
-  local task
-  local function clear_task()
-    if sess.background_tasks[call.id] == task then sess.background_tasks[call.id] = nil end
-  end
-  local function enqueue_wake()
-    if not sess._closed then sess.queue:push({ type = 'wake', data = { event_idx = #sess.events } }) end
-  end
-
-  task = async
+--- Register before emitting the initial result and remove before emitting the final one.
+local function spawn_background_task(sess, call, args, result, finish)
+  local task = async
     .run('otto.bg.' .. call.name, function()
-      local ok, err = pcall(function()
-        local finish_ok, res = util.pcall(finish)
-        if not finish_ok then res = { status = 'error', output = tostring(res) } end
-        if sess._closed then return end
-        finalize_tool_result(sess, call, args, res)
-        clear_task()
-        enqueue_wake()
-      end)
-      clear_task()
-      if ok or sess._closed then return end
-      if util.is_closing(err) then
-        sess:emit({ type = 'tool_result', id = call.id, status = 'error', output = 'Aborted' })
-        if sess.task == nil and next(sess.background_tasks) == nil then
-          sess:emit({ type = 'status', status = 'idle' })
-        end
-      else
-        sess:emit({ type = 'tool_result', id = call.id, status = 'error', output = tostring(err) })
-        enqueue_wake()
-      end
+      local ok, res = util.pcall(finish)
+      if sess._closed then return end
+      if not ok then res = { status = 'error', output = tostring(res) } end
+      return finalize_tool_result(sess, call, args, res)
     end)
     :detach()
 
-  sess.background_tasks[call.id] = task
-  task:on_complete(clear_task)
+  local bg = { task = task, call = call, result = result }
+  sess.background_tasks[call.id] = bg
+  task:on_complete(function(err, final)
+    if sess.background_tasks[call.id] == bg then sess.background_tasks[call.id] = nil end
+    if sess._closed then return end
+    if err == 'closed' then
+      sess:emit({ type = 'tool_result', id = call.id, status = 'error', output = 'Aborted' })
+      if sess.task == nil and next(sess.background_tasks) == nil then
+        sess:emit({ type = 'status', status = 'idle' })
+      end
+      return
+    end
+    sess:emit(final or { type = 'tool_result', id = call.id, status = 'error', output = tostring(err) })
+    sess.queue:push({ type = 'wake', data = { event_idx = #sess.events } })
+  end)
 end
 
 --- Execute one `tool_call` (lookup -> `on_tool_call` -> `tool:execute` -> result pipeline -> optional detach).
@@ -121,8 +111,9 @@ local function run_tool_call(sess, call)
     or nil
   if type(res) == 'table' then res.finish = nil end
 
-  finalize_tool_result(sess, call, args, res)
-  if finish and not sess._closed then spawn_background_task(sess, call, args, finish) end
+  local result = finalize_tool_result(sess, call, args, res)
+  if finish and not sess._closed then spawn_background_task(sess, call, args, result, finish) end
+  sess:emit(result)
 end
 
 --- Execute `tool_call`s, batching consecutive `parallel = true` calls and checking steers between batches.

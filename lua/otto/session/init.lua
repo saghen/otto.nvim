@@ -35,6 +35,11 @@ local util = require('otto.util')
 --- @field delay_ms integer
 --- @field kind? string
 
+--- @class otto.session.BackgroundTask
+--- @field task vim.async.Task<any> Detached `finish()` task.
+--- @field call otto.store.Event Original `tool_call`.
+--- @field result otto.store.Event Initial `tool_result` with `status = 'background'`.
+
 --- @class otto.Session
 --- @field id string
 --- @field parent? { id: string, tool_call_id: string }
@@ -47,7 +52,7 @@ local util = require('otto.util')
 --- @field queue otto.session.Queue
 --- @field children table<string, otto.Session>
 --- @field task? vim.async.Task<any>
---- @field background_tasks table<string, vim.async.Task<any>>
+--- @field background_tasks table<string, otto.session.BackgroundTask> Keyed by tool call ID.
 --- @field package _writer? otto.store.Writer
 --- @field package _bus otto.session.Bus
 --- @field package _derived otto.session.Derived
@@ -98,14 +103,14 @@ function Session:cost() return self:_derived_state().cost end
 function Session:context_tokens() return self:_derived_state().context_tokens end
 function Session:running_calls() return self:_derived_state().running_calls end
 
---- Active detached background `tool_call` events in call order.
+--- Active detached `tool_call` events, oldest first.
 --- @return otto.store.Event[]
 function Session:background_calls()
-  if next(self.background_tasks) == nil then return {} end
   local out = {} --- @type otto.store.Event[]
-  for _, call in ipairs(self:_derived_state().background_calls) do
-    if self.background_tasks[call.id] ~= nil then out[#out + 1] = call end
+  for _, bg in pairs(self.background_tasks) do
+    out[#out + 1] = bg.call
   end
+  table.sort(out, function(a, b) return a.at < b.at or (a.at == b.at and a.id < b.id) end)
   return out
 end
 
@@ -235,8 +240,8 @@ function Session:abort()
     return restored
   end
 
-  for _, task in ipairs(vim.tbl_values(self.background_tasks)) do
-    task:close()
+  for _, bg in ipairs(vim.tbl_values(self.background_tasks)) do
+    bg.task:close()
   end
   return {}
 end
@@ -269,9 +274,9 @@ function Session:close()
     self.task:close()
     self.task = nil
   end
-  for call_id, task in pairs(self.background_tasks) do
+  for call_id, bg in pairs(self.background_tasks) do
     self.background_tasks[call_id] = nil
-    task:close()
+    bg.task:close()
   end
 
   hooks.clear_session(self)
